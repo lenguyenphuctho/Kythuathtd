@@ -91,7 +91,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
     },
     {
       id: 'maintenance' as NavTab,
-      label: 'Bảo dưỡng định kỳ',
+      label: 'Bảo dưỡng & An toàn',
       icon: CalendarCheck,
       color: 'text-indigo-600 bg-indigo-50',
     },

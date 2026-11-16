@@ -15,14 +15,19 @@ import {
   MapPin,
   Cpu,
   Layers,
+  ShieldCheck,
 } from 'lucide-react';
-import { WorkOrder, LocationItem, EquipmentItem, isWorkOrderCompleted } from '../../types';
+import { WorkOrder, LocationItem, EquipmentItem, MaintenancePlanType, PpmTemplate, isWorkOrderCompleted } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge } from '../common/Badge';
 import { formatDateOnly } from '../../utils/formatters';
+import { getTodayHoChiMinh, getWorkOrderDueYmd } from '../../utils/maintenanceUtils';
+import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
+import { PpmTemplatesSection } from './PpmTemplatesSection';
 
 interface TechnicianMaintenanceViewProps {
   workOrders: WorkOrder[];
+  ppmTemplates?: Partial<Record<MaintenancePlanType, PpmTemplate>>;
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   onSelectWorkOrder: (wo: WorkOrder, readOnly?: boolean) => void;
@@ -32,6 +37,7 @@ interface TechnicianMaintenanceViewProps {
 
 export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps> = ({
   workOrders,
+  ppmTemplates = {},
   locations,
   equipmentList,
   onSelectWorkOrder,
@@ -52,13 +58,15 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'repair' | 'maintenance' | 'self_created' | 'other'>('all');
 
-  const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
+  const todayStr = getTodayHoChiMinh();
 
   const getDaysDiff = (dueDateStr?: string) => {
-    if (!dueDateStr) return 999;
-    const due = new Date(dueDateStr.split('T')[0]).getTime();
-    const cur = new Date(todayStr).getTime();
+    const dueYmd = getWorkOrderDueYmd(dueDateStr);
+    if (!dueYmd) return 999;
+    const [dy, dm, dd] = dueYmd.split('-').map(Number);
+    const [ty, tm, td] = todayStr.split('-').map(Number);
+    const due = Date.UTC(dy, dm - 1, dd);
+    const cur = Date.UTC(ty, tm - 1, td);
     return Math.round((due - cur) / (1000 * 60 * 60 * 24));
   };
 
@@ -173,7 +181,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
             </div>
             <div>
               <h1 className="text-base font-black text-slate-900 leading-tight">
-                Quản lý Bảo dưỡng
+                Bảo dưỡng &amp; An toàn
               </h1>
               <p className="text-[11px] text-slate-500">
                 Kế hoạch định kỳ & Hồ sơ việc đã hoàn thành
@@ -221,6 +229,16 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
         </div>
       </div>
 
+      {/* Khu Mẫu checklist (KTV chỉ xem) */}
+      <PpmTemplatesSection
+        templates={ppmTemplates}
+        isAdmin={false}
+        currentUser={userProfile}
+        onSuccessToast={() => {}}
+        onError={() => {}}
+        compact
+      />
+
       {/* ===================== TAB 1: ĐỊNH KỲ ===================== */}
       {activeTab === 'periodic' && (
         <div className="space-y-3">
@@ -259,9 +277,10 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                 const eqName = getEquipmentName(wo.equipmentId);
                 const locName = getLocationName(wo.locationId);
 
-                // Checklist calculation
-                const totalChecklist = wo.checklistResults?.length || 0;
-                const doneChecklist = wo.checklistResults?.filter((c) => c.done).length || 0;
+                // Checklist calculation (hỗ trợ cả map mới và array cũ)
+                const clStats = getUnifiedChecklistBadgeInfo(wo);
+                const totalChecklist = clStats.totalCount;
+                const doneChecklist = clStats.doneCount;
 
                 return (
                   <div
@@ -282,6 +301,20 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                           <span className="font-mono text-xs font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-100">
                             {wo.code}
                           </span>
+                          {wo.planType === 'safety' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <ShieldCheck className="w-3 h-3" /> An toàn
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              <CalendarCheck className="w-3 h-3" /> Bảo dưỡng
+                            </span>
+                          )}
+                          {clStats.hasKC && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-600 text-white">
+                              KC
+                            </span>
+                          )}
                           <PriorityBadge priority={wo.priority} />
 
                           {/* Deadline Badge */}
@@ -406,7 +439,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 focus:ring-2 focus:ring-emerald-500 shadow-2xs"
               >
                 <option value="all">Tất cả loại việc</option>
-                <option value="maintenance">Bảo dưỡng định kỳ</option>
+                <option value="maintenance">Bảo dưỡng &amp; An toàn</option>
                 <option value="repair">Sửa chữa đột xuất</option>
                 <option value="self_created">KTV tự tạo</option>
                 <option value="other">Loại khác</option>
@@ -431,6 +464,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                 const eqName = getEquipmentName(wo.equipmentId);
                 const locName = getLocationName(wo.locationId);
                 const finishDate = wo.completedAt || wo.closedAt || wo.createdAt;
+                const completedClStats = getUnifiedChecklistBadgeInfo(wo);
 
                 return (
                   <div
@@ -444,6 +478,26 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                           <span className="font-mono text-xs font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-100">
                             {wo.code}
                           </span>
+                          {wo.planType === 'safety' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <ShieldCheck className="w-3 h-3" /> An toàn
+                            </span>
+                          )}
+                          {(wo.planType === 'maintenance' || (wo.orderType === 'maintenance' && wo.planId && !wo.planType)) && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              <CalendarCheck className="w-3 h-3" /> Bảo dưỡng
+                            </span>
+                          )}
+                          {completedClStats.isTemplate && completedClStats.totalCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              {completedClStats.doneCount}/{completedClStats.totalCount}
+                            </span>
+                          )}
+                          {completedClStats.hasKC && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-600 text-white">
+                              KC
+                            </span>
+                          )}
                           <PriorityBadge priority={wo.priority} />
                           {wo.selfCreated && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-100 text-purple-800 border border-purple-200">

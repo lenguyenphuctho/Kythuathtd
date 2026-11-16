@@ -360,6 +360,22 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    // PPM Checklist Templates (đọc: admin, kỹ thuật viên, viewer; ghi: chỉ admin)
+    match /ppmTemplates/{templateId} {
+      allow read: if isTechnician() || isViewer();
+      allow create, update: if isAdmin() &&
+        templateId in ['maintenance', 'safety'] &&
+        request.resource.data.type == templateId &&
+        request.resource.data.version is int &&
+        request.resource.data.items is list;
+      allow delete: if isAdmin();
+
+      match /versions/{versionId} {
+        allow read: if isTechnician() || isViewer();
+        allow create, update, delete: if isAdmin();
+      }
+    }
+
     // Cost Entries (Admin only)
     match /costEntries/{costId} {
       allow read: if isAdmin();
@@ -396,8 +412,26 @@ service cloud.firestore {
     // Web Push Subscriptions (0 VND Lock-Screen Push Notifications)
     match /pushSubscriptions/{subId} {
       allow read: if isAuthorizedUser();
-      allow create, update: if isAuthorizedUser() && request.auth.uid == request.resource.data.uid;
+      allow create: if isAuthorizedUser() && request.auth.uid == request.resource.data.uid;
+      allow update: if isAuthorizedUser() &&
+        request.auth.uid == resource.data.uid &&
+        request.auth.uid == request.resource.data.uid;
       allow delete: if isAdmin() || (isAuthorizedUser() && resource.data.uid == request.auth.uid);
+    }
+
+    // Work Order Videos (Google Drive resumable upload metadata)
+    match /workOrderVideos/{videoId} {
+      allow read: if canReadWorkOrderSubResource();
+      allow create: if isAdmin() || (
+        isAuthorizedUser() &&
+        !isViewer() &&
+        request.resource.data.uploadedBy == request.auth.uid &&
+        'workOrderId' in request.resource.data &&
+        exists(/databases/$(database)/documents/workOrders/$(request.resource.data.workOrderId)) &&
+        !isOrderFinished(request.resource.data.workOrderId) &&
+        (isTechnician() || requesterCanSeeWorkOrder(request.resource.data.workOrderId))
+      );
+      allow update, delete: if isAdmin();
     }
   }
 }

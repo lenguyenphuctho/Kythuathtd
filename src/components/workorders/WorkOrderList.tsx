@@ -49,6 +49,7 @@ interface WorkOrderListProps {
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   technicians: UserProfile[];
+  allUsers?: UserProfile[];
   allowedUsers?: AllowedUser[];
   inventoryItems?: InventoryItem[];
   initialStatusFilter?: string;
@@ -63,6 +64,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
   locations,
   equipmentList,
   technicians,
+  allUsers,
   allowedUsers = [],
   inventoryItems = [],
   initialStatusFilter,
@@ -728,6 +730,8 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
                     location={locationMap.get(wo.locationId)}
                     equipment={wo.equipmentId ? equipmentMap.get(wo.equipmentId) : undefined}
                     technicians={technicians}
+                    allUsers={allUsers}
+                    allowedUsers={allowedUsers}
                     onClick={() => setSelectedWorkOrder(wo)}
                   />
 
@@ -853,6 +857,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         locations={locations}
         equipmentList={equipmentList}
         technicians={technicians}
+        allUsers={allUsers}
         allowedUsers={allowedUsers}
         onClose={() => setIsCreateModalOpen(false)}
         onSuccess={(newWo) => {
@@ -868,6 +873,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         locations={locations}
         equipmentList={equipmentList}
         technicians={technicians}
+        allUsers={allUsers}
         allowedUsers={allowedUsers}
         inventoryItems={inventoryItems}
         onClose={() => setSelectedWorkOrder(null)}
@@ -889,7 +895,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
           isOpen={Boolean(zaloTargetWorkOrder)}
           onClose={() => setZaloTargetWorkOrder(null)}
           workOrder={zaloTargetWorkOrder}
-          technician={technicians.find((t) => t.uid === zaloTargetWorkOrder.assigneeId) || null}
+          technician={(allUsers || technicians).find((t) => t.uid === zaloTargetWorkOrder.assigneeId) || null}
           location={locationMap.get(zaloTargetWorkOrder.locationId) || null}
           equipment={zaloTargetWorkOrder.equipmentId ? equipmentMap.get(zaloTargetWorkOrder.equipmentId) || null : null}
           type={zaloModalType}
@@ -910,6 +916,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
           locations={locations}
           equipmentList={equipmentList}
           technicians={technicians}
+          allUsers={allUsers}
           allowedUsers={allowedUsers}
           workOrders={workOrders}
           targetWorkOrder={targetAssignOrder}

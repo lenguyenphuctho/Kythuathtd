@@ -1,0 +1,1383 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  ListChecks,
+  ShieldCheck,
+  CalendarCheck,
+  ChevronDown,
+  ChevronRight,
+  Star,
+  CheckCircle2,
+  XCircle,
+  Camera,
+  Image as ImageIcon,
+  Trash2,
+  Eye,
+  AlertTriangle,
+  WifiOff,
+  CloudCheck,
+  Loader2,
+  ArrowDownCircle,
+  Send,
+  Wrench,
+  X,
+  Info,
+} from 'lucide-react';
+import {
+  WorkOrder,
+  WorkOrderPhoto,
+  PpmTemplateItem,
+  SafetySeverityCode,
+  SAFETY_SEVERITY_LEVELS,
+  TemplateChecklistResultEntry,
+  TemplateChecklistSummary,
+} from '../../types';
+import {
+  getChecklistItemKeys,
+  getTemplateChecklistMap,
+  validateChecklistEntry,
+  computeTemplateChecklistStats,
+  loadOfflineChecklistDraft,
+  saveOfflineChecklistDraft,
+} from '../../utils/checklistUtils';
+import { compressImage } from '../../utils/imageCompressor';
+import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
+import { db } from '../../services/firebase';
+import { doc, updateDoc, addDoc, deleteDoc, collection } from 'firebase/firestore';
+import { useAuth } from '../../context/AuthContext';
+
+interface TemplateChecklistSectionProps {
+  workOrder: WorkOrder;
+  locationName: string;
+  equipmentName?: string;
+  assigneeDisplay: string;
+  photos: WorkOrderPhoto[];
+  canEdit: boolean;
+  isSubmittingApproval?: boolean;
+  onSubmitForApproval: (
+    summary: TemplateChecklistSummary,
+    latestMap: Record<string, TemplateChecklistResultEntry>
+  ) => Promise<void>;
+  onError: (msg: string) => void;
+  onSuccessToast: (msg: string) => void;
+}
+
+interface GroupedSection {
+  groupId: string;
+  sectionCode: string;
+  sectionTitle: string;
+  items: { item: PpmTemplateItem; key: string; flatIndex: number }[];
+}
+
+type SaveState = 'idle' | 'saving' | 'saved' | 'offline' | 'error';
+
+const MAX_PHOTOS_PER_ITEM = 3;
+const DEBOUNCE_MS = 1000;
+
+function sanitizeEntryForFirestore(
+  entry: TemplateChecklistResultEntry
+): Record<string, any> {
+  const clean: Record<string, any> = {
+    updatedAt: entry.updatedAt || new Date().toISOString(),
+  };
+  if (entry.result === 'pass' || entry.result === 'fail') {
+    clean.result = entry.result;
+  }
+  if (entry.result === 'fail' && (entry.severity === 'KC' || entry.severity === 'NT' || entry.severity === 'TD')) {
+    clean.severity = entry.severity;
+  }
+  if (entry.reason && entry.reason.trim()) {
+    clean.reason = entry.reason.trim();
+  } else if (entry.reason === '') {
+    clean.reason = '';
+  }
+  if (typeof entry.value === 'string') {
+    clean.value = entry.value;
+  }
+  if (typeof entry.note === 'string') {
+    clean.note = entry.note;
+  }
+  return clean;
+}
+
+export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> = ({
+  workOrder,
+  locationName,
+  equipmentName,
+  assigneeDisplay,
+  photos,
+  canEdit,
+  isSubmittingApproval = false,
+  onSubmitForApproval,
+  onError,
+  onSuccessToast,
+}) => {
+  const { userProfile, isAdmin } = useAuth();
+  const isSafety = workOrder.planType === 'safety';
+  const planType = isSafety ? 'safety' : 'maintenance';
+  const snapshot = useMemo(
+    () => (Array.isArray(workOrder.checklistSnapshot) ? workOrder.checklistSnapshot : []),
+    [workOrder.checklistSnapshot]
+  );
+  const itemKeys = useMemo(() => getChecklistItemKeys(snapshot), [snapshot]);
+
+  // Local optimistic map merged with Firestore & offline localStorage draft
+  const [localMap, setLocalMap] = useState<Record<string, TemplateChecklistResultEntry>>(() => {
+    const serverMap = getTemplateChecklistMap(workOrder);
+    const draft = loadOfflineChecklistDraft(workOrder.id);
+    return { ...serverMap, ...draft.pendingKeys };
+  });
+
+  const [pendingOfflineKeys, setPendingOfflineKeys] = useState<Record<string, TemplateChecklistResultEntry>>(
+    () => loadOfflineChecklistDraft(workOrder.id).pendingKeys
+  );
+  const [saveState, setSaveState] = useState<SaveState>(() =>
+    Object.keys(loadOfflineChecklistDraft(workOrder.id).pendingKeys).length > 0 ? 'offline' : 'idle'
+  );
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  // Accordion UI state: groups start expanded; items start collapsed
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [expandedItems, setExpandedItems] = useState<Set<string>>(() => new Set());
+  const itemRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Photo upload & preview state per checklist item
+  const [uploadingItemKey, setUploadingItemKey] = useState<string | null>(null);
+  const [targetPhotoItemKey, setTargetPhotoItemKey] = useState<string | null>(null);
+  const [previewPhoto, setPreviewPhoto] = useState<WorkOrderPhoto | null>(null);
+  const [deletingPhotoId, setDeletingPhotoId] = useState<string | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const libraryInputRef = useRef<HTMLInputElement>(null);
+
+  // Refs for debounced per-item Firestore writes & flush without stale closures
+  const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const latestMapRef = useRef<Record<string, TemplateChecklistResultEntry>>(localMap);
+  const pendingOfflineRef = useRef<Record<string, TemplateChecklistResultEntry>>(pendingOfflineKeys);
+  const workOrderRef = useRef<WorkOrder>(workOrder);
+
+  latestMapRef.current = localMap;
+  pendingOfflineRef.current = pendingOfflineKeys;
+  workOrderRef.current = workOrder;
+
+  // Sync incoming Firestore snapshot changes while preserving local unsynced/offline edits
+  useEffect(() => {
+    const serverMap = getTemplateChecklistMap(workOrder);
+    const draft = loadOfflineChecklistDraft(workOrder.id);
+    setPendingOfflineKeys(draft.pendingKeys);
+    setLocalMap((prev) => {
+      const merged: Record<string, TemplateChecklistResultEntry> = { ...serverMap };
+      // Keep items currently waiting for debounce timer
+      Object.keys(timersRef.current).forEach((k) => {
+        if (prev[k]) merged[k] = prev[k];
+      });
+      // Keep items queued offline in localStorage
+      Object.entries(draft.pendingKeys).forEach(([k, entry]) => {
+        merged[k] = entry;
+      });
+      return merged;
+    });
+  }, [workOrder.id, workOrder.checklistResults]);
+
+  // Write a single item via Firestore field-path updateDoc(`checklistResults.${key}`)
+  const writeItemToFirestore = useCallback(
+    async (itemKey: string, entry: TemplateChecklistResultEntry): Promise<boolean> => {
+      const currentWo = workOrderRef.current;
+      const cleanEntry = sanitizeEntryForFirestore(entry);
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const nextPending = { ...pendingOfflineRef.current, [itemKey]: cleanEntry };
+        pendingOfflineRef.current = nextPending;
+        setPendingOfflineKeys(nextPending);
+        saveOfflineChecklistDraft(currentWo.id, nextPending);
+        setSaveState('offline');
+        return false;
+      }
+
+      try {
+        setSaveState('saving');
+        const payload: Record<string, any> = {
+          [`checklistResults.${itemKey}`]: cleanEntry,
+          updatedAt: new Date().toISOString(),
+        };
+        if (currentWo.status === 'Mới' || currentWo.status === 'Đã duyệt') {
+          payload.status = 'Đang xử lý';
+        }
+        await updateDoc(doc(db, 'workOrders', currentWo.id), payload);
+
+        if (pendingOfflineRef.current[itemKey]) {
+          const nextPending = { ...pendingOfflineRef.current };
+          delete nextPending[itemKey];
+          pendingOfflineRef.current = nextPending;
+          setPendingOfflineKeys(nextPending);
+          saveOfflineChecklistDraft(currentWo.id, nextPending);
+        }
+
+        if (Object.keys(pendingOfflineRef.current).length > 0) {
+          setSaveState('offline');
+        } else {
+          setSaveState('saved');
+        }
+        return true;
+      } catch (err: any) {
+        console.warn(`Lỗi lưu checklist mục ${itemKey}:`, err);
+        const code = err?.code || '';
+        const isNetworkIssue =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          code === 'unavailable' ||
+          code === 'deadline-exceeded' ||
+          /network|offline|fetch/i.test(err?.message || '');
+
+        if (isNetworkIssue) {
+          const nextPending = { ...pendingOfflineRef.current, [itemKey]: cleanEntry };
+          pendingOfflineRef.current = nextPending;
+          setPendingOfflineKeys(nextPending);
+          saveOfflineChecklistDraft(currentWo.id, nextPending);
+          setSaveState('offline');
+        } else {
+          setSaveState('error');
+        }
+        return false;
+      }
+    },
+    []
+  );
+
+  // Flush all queued offline items + active debounce timers
+  const flushAllPending = useCallback(async (): Promise<boolean> => {
+    const activeTimerKeys = Object.keys(timersRef.current);
+    activeTimerKeys.forEach((k) => {
+      clearTimeout(timersRef.current[k]);
+      delete timersRef.current[k];
+    });
+
+    const keysToSync = new Set<string>([
+      ...activeTimerKeys,
+      ...Object.keys(pendingOfflineRef.current),
+    ]);
+
+    if (keysToSync.size === 0) return true;
+
+    let allOk = true;
+    for (const key of Array.from(keysToSync)) {
+      const entry = pendingOfflineRef.current[key] || latestMapRef.current[key];
+      if (!entry) continue;
+      const ok = await writeItemToFirestore(key, entry);
+      if (!ok) allOk = false;
+    }
+    return allOk;
+  }, [writeItemToFirestore]);
+
+  // Monitor browser online/offline and flush pending drafts automatically
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      flushAllPending();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      if (Object.keys(pendingOfflineRef.current).length > 0 || Object.keys(timersRef.current).length > 0) {
+        setSaveState('offline');
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    // Flush leftover offline draft on mount if already online
+    if (typeof navigator !== 'undefined' && navigator.onLine && Object.keys(pendingOfflineRef.current).length > 0) {
+      flushAllPending();
+    }
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [flushAllPending]);
+
+  // Cleanup pending debounce timers on unmount (save pending to offline draft if unmounted mid-edit)
+  useEffect(() => {
+    return () => {
+      const timerKeys = Object.keys(timersRef.current);
+      if (timerKeys.length > 0) {
+        const currentWo = workOrderRef.current;
+        const nextPending = { ...pendingOfflineRef.current };
+        timerKeys.forEach((k) => {
+          clearTimeout(timersRef.current[k]);
+          delete timersRef.current[k];
+          if (latestMapRef.current[k]) {
+            nextPending[k] = sanitizeEntryForFirestore(latestMapRef.current[k]);
+          }
+        });
+        saveOfflineChecklistDraft(currentWo.id, nextPending);
+      }
+    };
+  }, []);
+
+  // Schedule debounced per-item field-path update
+  const updateItemEntry = (
+    itemKey: string,
+    updater: (prev: TemplateChecklistResultEntry | undefined) => TemplateChecklistResultEntry
+  ) => {
+    if (!canEdit) return;
+    const prevEntry = latestMapRef.current[itemKey];
+    const nextEntry: TemplateChecklistResultEntry = {
+      ...updater(prevEntry),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextMap = { ...latestMapRef.current, [itemKey]: nextEntry };
+    latestMapRef.current = nextMap;
+    setLocalMap(nextMap);
+
+    // Save into offline draft immediately if browser is offline
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const nextPending = { ...pendingOfflineRef.current, [itemKey]: sanitizeEntryForFirestore(nextEntry) };
+      pendingOfflineRef.current = nextPending;
+      setPendingOfflineKeys(nextPending);
+      saveOfflineChecklistDraft(workOrder.id, nextPending);
+      setSaveState('offline');
+      return;
+    }
+
+    setSaveState('saving');
+    if (timersRef.current[itemKey]) {
+      clearTimeout(timersRef.current[itemKey]);
+    }
+    timersRef.current[itemKey] = setTimeout(() => {
+      delete timersRef.current[itemKey];
+      writeItemToFirestore(itemKey, latestMapRef.current[itemKey]);
+    }, DEBOUNCE_MS);
+  };
+
+  // Group items by sectionTitle / sectionCode while keeping exact snapshot order
+  const groupedSections: GroupedSection[] = useMemo(() => {
+    const groups: GroupedSection[] = [];
+    const groupMap = new Map<string, GroupedSection>();
+
+    snapshot.forEach((item, idx) => {
+      const key = itemKeys[idx];
+      const secTitle = (item.sectionTitle || '').trim() || 'Hạng mục kiểm tra chung';
+      const secCode = (item.sectionCode || '').trim();
+      const groupId = `${secCode}::${secTitle}`;
+
+      let group = groupMap.get(groupId);
+      if (!group) {
+        group = {
+          groupId,
+          sectionCode: secCode,
+          sectionTitle: secTitle,
+          items: [],
+        };
+        groupMap.set(groupId, group);
+        groups.push(group);
+      }
+      group.items.push({ item, key, flatIndex: idx });
+    });
+
+    return groups;
+  }, [snapshot, itemKeys]);
+
+  // Map photos attached specifically to checklist items
+  const photosByItemKey = useMemo(() => {
+    const map: Record<string, WorkOrderPhoto[]> = {};
+    photos
+      .filter((p) => p.kind === 'checklist' && p.itemNo)
+      .forEach((p) => {
+        const k = p.itemNo!;
+        if (!map[k]) map[k] = [];
+        map[k].push(p);
+      });
+    return map;
+  }, [photos]);
+
+  const stats = useMemo(
+    () => computeTemplateChecklistStats(workOrder, localMap),
+    [workOrder, localMap]
+  );
+
+  // Highlighted Failed Items list when Admin / reviewer inspects Chờ duyệt or finished order
+  const failedItemsForReview = useMemo(() => {
+    const severityWeight: Record<string, number> = { KC: 0, NT: 1, TD: 2 };
+    return snapshot
+      .map((item, idx) => {
+        const key = itemKeys[idx];
+        const entry = localMap[key];
+        return { item, key, entry };
+      })
+      .filter(({ entry }) => entry?.result === 'fail')
+      .sort((a, b) => {
+        const wA = a.entry?.severity ? severityWeight[a.entry.severity] ?? 9 : 9;
+        const wB = b.entry?.severity ? severityWeight[b.entry.severity] ?? 9 : 9;
+        return wA - wB;
+      });
+  }, [snapshot, itemKeys, localMap]);
+
+  const toggleGroup = (groupId: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  const toggleItem = (key: string) => {
+    setExpandedItems((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleScrollToFirstIncomplete = () => {
+    const targetKey = stats.firstIncompleteKey;
+    if (!targetKey) return;
+
+    // Ensure its group is expanded and item itself is expanded
+    const ownerGroup = groupedSections.find((g) => g.items.some((i) => i.key === targetKey));
+    if (ownerGroup) {
+      setCollapsedGroups((prev) => {
+        const next = new Set(prev);
+        next.delete(ownerGroup.groupId);
+        return next;
+      });
+    }
+    setExpandedItems((prev) => {
+      const next = new Set(prev);
+      next.add(targetKey);
+      return next;
+    });
+
+    setTimeout(() => {
+      const el = itemRowRefs.current[targetKey];
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 80);
+  };
+
+  // Photo handlers per checklist item
+  const triggerItemCamera = (itemKey: string) => {
+    if (!canEdit || uploadingItemKey) return;
+    setTargetPhotoItemKey(itemKey);
+    if (cameraInputRef.current) {
+      cameraInputRef.current.value = '';
+      cameraInputRef.current.click();
+    }
+  };
+
+  const triggerItemLibrary = (itemKey: string) => {
+    if (!canEdit || uploadingItemKey) return;
+    setTargetPhotoItemKey(itemKey);
+    if (libraryInputRef.current) {
+      libraryInputRef.current.value = '';
+      libraryInputRef.current.click();
+    }
+  };
+
+  const handleItemPhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    const itemKey = targetPhotoItemKey;
+    if (!files || files.length === 0 || !itemKey) return;
+
+    if (!userProfile) {
+      onError('Bạn cần đăng nhập để tải ảnh lên');
+      return;
+    }
+
+    const existing = photosByItemKey[itemKey] || [];
+    const remaining = MAX_PHOTOS_PER_ITEM - existing.length;
+    if (remaining <= 0) {
+      onError(`Mỗi hạng mục chỉ được lưu tối đa ${MAX_PHOTOS_PER_ITEM} ảnh.`);
+      return;
+    }
+
+    const chosen = Array.from(files).slice(0, remaining);
+    if (files.length > remaining) {
+      onError(`Chỉ còn trống ${remaining} ảnh cho hạng mục này (tối đa ${MAX_PHOTOS_PER_ITEM} ảnh).`);
+    }
+
+    try {
+      setUploadingItemKey(itemKey);
+      let uploaded = 0;
+      for (const file of chosen) {
+        const compressed = await compressImage(file);
+        await addDoc(collection(db, 'workOrderPhotos'), {
+          workOrderId: workOrder.id,
+          kind: 'checklist',
+          itemNo: itemKey,
+          dataUrl: compressed.dataUrl,
+          takenBy: userProfile.uid,
+          takenByName: userProfile.displayName || 'Kỹ thuật viên',
+          takenAt: new Date().toISOString(),
+        });
+        uploaded++;
+      }
+      if (uploaded > 0) {
+        onSuccessToast(`Đã thêm ${uploaded} ảnh vào mục #${itemKey}`);
+      }
+    } catch (err: any) {
+      console.error('Lỗi tải ảnh checklist:', err);
+      onError(err?.message || 'Không thể tải ảnh lên cho hạng mục này');
+    } finally {
+      setUploadingItemKey(null);
+      setTargetPhotoItemKey(null);
+    }
+  };
+
+  const handleDeleteItemPhoto = async (photo: WorkOrderPhoto) => {
+    if (!canEdit) return;
+    try {
+      setDeletingPhotoId(photo.id);
+      await deleteDoc(doc(db, 'workOrderPhotos', photo.id));
+      onSuccessToast('Đã xóa ảnh checklist');
+    } catch (err) {
+      console.error('Lỗi xóa ảnh checklist:', err);
+      onError('Không thể xóa ảnh');
+    } finally {
+      setDeletingPhotoId(null);
+    }
+  };
+
+  const handleTriggerSubmit = async () => {
+    if (!stats.allValid) return;
+    const flushed = await flushAllPending();
+    if (!flushed) {
+      onError('Chưa đồng bộ xong dữ liệu offline. Vui lòng kiểm tra mạng và thử lại.');
+      return;
+    }
+    const submittedAt = new Date().toISOString();
+    await onSubmitForApproval(
+      {
+        passCount: stats.passCount,
+        failCount: stats.failCount,
+        hasKC: stats.hasKC,
+        submittedAt,
+      },
+      latestMapRef.current
+    );
+  };
+
+  const progressPercent = stats.total > 0 ? Math.round((stats.evaluatedCount / stats.total) * 100) : 0;
+  const dateDisplay = formatDateOnly(workOrder.dueDate || workOrder.createdAt);
+  const toolsPrepText = useMemo(() => {
+    if (!isSafety) return '';
+    // Chỉ hiển thị dụng cụ chuẩn bị nếu có thiết bị/chi tiết được cấu hình hoặc ghi chú [Dụng cụ: ...]
+    const match = (workOrder.description || '').match(/\[Dụng cụ:\s*([^\]]+)\]/i);
+    if (match?.[1]?.trim()) return match[1].trim();
+    if (equipmentName) return `Kiểm tra trực tiếp: ${equipmentName}`;
+    return '';
+  }, [isSafety, workOrder.description, equipmentName]);
+
+  const showSubmitFooter =
+    canEdit && workOrder.status !== 'Chờ duyệt' && workOrder.status !== 'Hoàn thành' && workOrder.status !== 'Đã đóng';
+
+  const isReviewMode = workOrder.status === 'Chờ duyệt' || !canEdit;
+
+  return (
+    <div
+      className={`rounded-3xl border-2 overflow-hidden shadow-xs ${
+        isSafety
+          ? 'border-emerald-200 bg-emerald-50/20'
+          : 'border-indigo-200 bg-indigo-50/20'
+      }`}
+    >
+      {/* Hidden file inputs for per-item mobile camera / gallery */}
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handleItemPhotoSelected}
+        className="hidden"
+      />
+      <input
+        ref={libraryInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleItemPhotoSelected}
+        className="hidden"
+      />
+
+      {/* 1. CHECKLIST HEADER METADATA */}
+      <div
+        className={`p-4 sm:p-5 border-b ${
+          isSafety
+            ? 'bg-gradient-to-r from-emerald-50 to-teal-50/70 border-emerald-200'
+            : 'bg-gradient-to-r from-indigo-50 to-blue-50/70 border-indigo-200'
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div
+              className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 shadow-xs ${
+                isSafety ? 'bg-emerald-600 text-white' : 'bg-indigo-600 text-white'
+              }`}
+            >
+              {isSafety ? <ShieldCheck className="w-5 h-5" /> : <CalendarCheck className="w-5 h-5" />}
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-black text-slate-900">Checklist</h3>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-black border ${
+                    isSafety
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                      : 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                  }`}
+                >
+                  {isSafety ? 'An toàn' : 'Bảo dưỡng'}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold bg-white text-slate-700 border border-slate-200">
+                  Mẫu v{workOrder.templateVersion || 1}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Cơ sở: <strong className="text-slate-900">{locationName}</strong>
+              </p>
+            </div>
+          </div>
+
+          {/* Save status indicator */}
+          <div className="flex items-center gap-1.5">
+            {saveState === 'saving' && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-xl bg-blue-100 text-blue-800 border border-blue-200">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Đang lưu...</span>
+              </span>
+            )}
+            {saveState === 'saved' && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-xl bg-emerald-100 text-emerald-800 border border-emerald-200">
+                <CloudCheck className="w-3.5 h-3.5" />
+                <span>Đã lưu</span>
+              </span>
+            )}
+            {(saveState === 'offline' || (!isOnline && Object.keys(pendingOfflineKeys).length > 0)) && (
+              <button
+                type="button"
+                onClick={() => flushAllPending()}
+                className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-xl bg-amber-100 text-amber-900 border border-amber-300"
+                title="Chạm để đồng bộ lại khi có mạng"
+              >
+                <WifiOff className="w-3.5 h-3.5" />
+                <span>Chờ đồng bộ (offline: {Object.keys(pendingOfflineKeys).length})</span>
+              </button>
+            )}
+            {saveState === 'error' && (
+              <button
+                type="button"
+                onClick={() => flushAllPending()}
+                className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-xl bg-rose-100 text-rose-800 border border-rose-300"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Lỗi lưu • Thử lại</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Metadata row: Cơ sở, Loại, Phiên bản, Người thực hiện, Ngày */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 text-xs bg-white/80 p-3 rounded-2xl border border-slate-200/80">
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Cơ sở</span>
+            <span className="font-bold text-slate-800 truncate block">{locationName}</span>
+          </div>
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Loại &amp; Phiên bản</span>
+            <span className="font-bold text-slate-800">
+              {isSafety ? 'An toàn' : 'Bảo dưỡng'} • v{workOrder.templateVersion || 1}
+            </span>
+          </div>
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Người thực hiện</span>
+            <span className="font-bold text-slate-800 truncate block">{assigneeDisplay}</span>
+          </div>
+          <div>
+            <span className="text-[10px] font-bold uppercase text-slate-400 block">Ngày</span>
+            <span className="font-bold text-slate-800">{dateDisplay}</span>
+          </div>
+        </div>
+
+        {/* Tools & Severity Legend for Safety checklists */}
+        {isSafety && (
+          <div className="mt-3 space-y-2">
+            {toolsPrepText && (
+              <div className="flex items-center gap-2 text-xs bg-white/90 px-3 py-2 rounded-xl border border-emerald-200 text-emerald-950">
+                <Wrench className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>
+                  <strong>Dụng cụ chuẩn bị:</strong> {toolsPrepText}
+                </span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[11px]">
+              {(['KC', 'NT', 'TD'] as SafetySeverityCode[]).map((code) => {
+                const def = SAFETY_SEVERITY_LEVELS[code];
+                return (
+                  <div
+                    key={code}
+                    className={`px-2.5 py-1.5 rounded-xl border flex items-center gap-2 ${def.badgeClass}`}
+                  >
+                    <span className="font-black text-xs px-1.5 py-0.5 rounded bg-white/80 shrink-0">
+                      {def.code}
+                    </span>
+                    <span className="leading-tight">
+                      <strong>{def.label}:</strong> {def.description}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 2. PROGRESS BAR & SUMMARY */}
+      <div className="p-4 bg-white border-b border-slate-200 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="text-xs sm:text-sm font-black text-slate-900">
+              Đã đánh giá <span className="text-blue-700 font-mono">{stats.evaluatedCount} / {stats.total}</span> hạng mục
+            </div>
+            <div className="text-xs text-slate-600 mt-0.5 flex items-center gap-2 flex-wrap">
+              <span>
+                Số mục Đạt: <strong className="text-emerald-700 font-mono">{stats.passCount} / {stats.total}</strong>
+              </span>
+              <span className="text-slate-300">|</span>
+              <span>
+                Số mục Không đạt: <strong className="text-rose-700 font-mono">{stats.failCount} / {stats.total}</strong>
+              </span>
+              {stats.hasKC && (
+                <span className="px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-600 text-white">
+                  CÓ MỤC KC
+                </span>
+              )}
+            </div>
+          </div>
+
+          {stats.firstIncompleteKey && (
+            <button
+              type="button"
+              onClick={handleScrollToFirstIncomplete}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 active:scale-95 text-blue-800 border border-blue-200 font-bold text-xs flex items-center gap-1.5 transition-all touch-manipulation cursor-pointer"
+            >
+              <ArrowDownCircle className="w-4 h-4 text-blue-600 shrink-0" />
+              <span>Cuộn tới mục chưa làm</span>
+            </button>
+          )}
+        </div>
+
+        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              stats.allValid
+                ? 'bg-emerald-500'
+                : stats.failCount > 0
+                ? 'bg-amber-500'
+                : 'bg-blue-600'
+            }`}
+            style={{ width: `${progressPercent}%` }}
+          />
+        </div>
+
+        {stats.missingInfoCount > 0 && (
+          <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Có <strong>{stats.missingInfoCount}</strong> mục &quot;Không đạt&quot; đang thiếu thông tin bắt buộc ({isSafety ? 'chọn mức KC / NT / TD' : 'nhập lý do không đạt'}).
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* 3. PRIORITY FAILED ITEMS BLOCK FOR REVIEW / CHỜ DUYỆT */}
+      {isReviewMode && failedItemsForReview.length > 0 && (
+        <div className="p-4 bg-rose-50/70 border-b border-rose-200 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs sm:text-sm font-black text-rose-900 uppercase tracking-wide flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>Hạng mục Không đạt ({failedItemsForReview.length}) — Ưu tiên kiểm tra</span>
+            </h4>
+            {stats.hasKC && (
+              <span className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white text-xs font-black">
+                KC KHẨN CẤP
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            {failedItemsForReview.map(({ item, key, entry }) => {
+              const sevDef = entry?.severity ? SAFETY_SEVERITY_LEVELS[entry.severity] : null;
+              const attached = photosByItemKey[key] || [];
+              const reading = (entry?.value || entry?.note || '').trim();
+              return (
+                <div
+                  key={`review-fail-${key}`}
+                  className={`p-3 rounded-2xl bg-white border space-y-1.5 shadow-2xs ${
+                    entry?.severity === 'KC' ? 'border-rose-400 ring-2 ring-rose-200' : 'border-rose-200'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {item.no && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[11px] font-bold text-slate-700">
+                          #{item.no}
+                        </span>
+                      )}
+                      {item.isKey && (
+                        <span className="inline-flex items-center text-amber-500" title="Hạng mục trọng yếu">
+                          <Star className="w-3.5 h-3.5 fill-amber-400" />
+                        </span>
+                      )}
+                      <span className="text-xs sm:text-sm font-bold text-slate-900">{item.name}</span>
+                    </div>
+                    {sevDef ? (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg text-xs font-black border shrink-0 ${
+                          entry?.severity === 'KC'
+                            ? 'bg-rose-600 text-white border-rose-700'
+                            : sevDef.badgeClass
+                        }`}
+                      >
+                        {sevDef.code} • {sevDef.label}
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-lg text-[11px] font-black bg-rose-100 text-rose-800 border border-rose-200 shrink-0">
+                        Không đạt
+                      </span>
+                    )}
+                  </div>
+
+                  {sevDef && (
+                    <p className="text-[11px] font-semibold text-rose-800">
+                      Quy định xử lý: {sevDef.description}
+                    </p>
+                  )}
+                  {entry?.reason && (
+                    <p className="text-xs text-slate-700">
+                      <strong className="text-rose-800">Lý do:</strong> {entry.reason}
+                    </p>
+                  )}
+                  {reading && (
+                    <p className="text-xs text-slate-600">
+                      <strong>Giá trị đo / ghi chú:</strong> {reading}
+                    </p>
+                  )}
+                  {attached.length > 0 && (
+                    <div className="flex items-center gap-2 pt-1 flex-wrap">
+                      {attached.map((photo) => (
+                        <button
+                          key={photo.id}
+                          type="button"
+                          onClick={() => setPreviewPhoto(photo)}
+                          className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 hover:ring-2 hover:ring-blue-400 shrink-0"
+                        >
+                          <img src={photo.dataUrl} alt={`Mục ${key}`} className="w-full h-full object-cover" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 4. GROUPED CHECKLIST ACCORDIONS */}
+      <div className="p-3 sm:p-4 space-y-3 bg-slate-50/70">
+        {groupedSections.map((group) => {
+          const isCollapsed = collapsedGroups.has(group.groupId);
+          let groupDone = 0;
+          let groupFail = 0;
+          let groupMissing = 0;
+          group.items.forEach(({ key }) => {
+            const v = validateChecklistEntry(localMap[key], planType);
+            if (v.evaluated) groupDone++;
+            if (v.result === 'fail') groupFail++;
+            if (v.missingInfo) groupMissing++;
+          });
+
+          return (
+            <div
+              key={group.groupId}
+              className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs"
+            >
+              {/* Section Header */}
+              <button
+                type="button"
+                onClick={() => toggleGroup(group.groupId)}
+                className="w-full min-h-[48px] px-3.5 py-2.5 bg-slate-100/80 hover:bg-slate-100 flex items-center justify-between gap-2 text-left transition-colors touch-manipulation cursor-pointer"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {isCollapsed ? (
+                    <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
+                  {group.sectionCode && (
+                    <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[11px] font-bold text-slate-700 shrink-0">
+                      {group.sectionCode}
+                    </span>
+                  )}
+                  <span className="text-xs sm:text-sm font-black text-slate-900 truncate">
+                    {group.sectionTitle}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {groupFail > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-rose-100 text-rose-700 text-[10px] font-black">
+                      {groupFail} K.đạt
+                    </span>
+                  )}
+                  {groupMissing > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-black">
+                      Thiếu TT
+                    </span>
+                  )}
+                  <span
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold border ${
+                      groupDone === group.items.length
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                        : 'bg-white text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {groupDone}/{group.items.length}
+                  </span>
+                </div>
+              </button>
+
+              {/* Section Items */}
+              {!isCollapsed && (
+                <div className="divide-y divide-slate-100">
+                  {group.items.map(({ item, key }) => {
+                    const entry = localMap[key];
+                    const validation = validateChecklistEntry(entry, planType);
+                    const isExpanded = expandedItems.has(key);
+                    const itemPhotos = photosByItemKey[key] || [];
+                    const isUploadingThis = uploadingItemKey === key;
+                    const severity = entry?.severity;
+                    const sevDef = severity ? SAFETY_SEVERITY_LEVELS[severity] : null;
+                    const readingText = entry?.value ?? entry?.note ?? '';
+
+                    const cardTintClass =
+                      validation.result === 'pass'
+                        ? 'bg-emerald-50/40'
+                        : validation.result === 'fail'
+                        ? 'bg-rose-50/45'
+                        : 'bg-white';
+
+                    return (
+                      <div
+                        key={key}
+                        ref={(el) => {
+                          itemRowRefs.current[key] = el;
+                        }}
+                        className={`transition-colors ${cardTintClass}`}
+                      >
+                        {/* Collapsed Summary Header (Tap to Expand) */}
+                        <button
+                          type="button"
+                          onClick={() => toggleItem(key)}
+                          className="w-full min-h-[52px] px-3.5 py-3 flex items-center justify-between gap-2 text-left touch-manipulation cursor-pointer hover:bg-slate-50/50"
+                        >
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <span className="mt-0.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[11px] font-bold shrink-0">
+                              {item.no || key}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                {item.isKey && (
+                                  <span
+                                    className="inline-flex items-center text-amber-500 shrink-0"
+                                    title="Hạng mục trọng yếu (Key)"
+                                  >
+                                    <Star className="w-3.5 h-3.5 fill-amber-400" />
+                                  </span>
+                                )}
+                                <span className="text-xs sm:text-sm font-bold text-slate-900 leading-snug break-words">
+                                  {item.name}
+                                </span>
+                              </div>
+
+                              {/* Status & info badges row */}
+                              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                {validation.result === 'pass' ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                    <CheckCircle2 className="w-3 h-3" /> Đạt
+                                  </span>
+                                ) : validation.result === 'fail' ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">
+                                    <XCircle className="w-3 h-3" /> Không đạt
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-500">
+                                    Chưa đánh giá
+                                  </span>
+                                )}
+
+                                {validation.result === 'fail' && sevDef && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-black border ${
+                                      severity === 'KC'
+                                        ? 'bg-rose-600 text-white border-rose-700'
+                                        : sevDef.badgeClass
+                                    }`}
+                                  >
+                                    {sevDef.code}
+                                  </span>
+                                )}
+
+                                {validation.missingInfo && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300">
+                                    <AlertTriangle className="w-3 h-3 text-amber-600" />
+                                    Thiếu thông tin
+                                  </span>
+                                )}
+
+                                {itemPhotos.length > 0 && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                                    <Camera className="w-3 h-3" />
+                                    {itemPhotos.length}/{MAX_PHOTOS_PER_ITEM}
+                                  </span>
+                                )}
+
+                                {readingText.trim() && (
+                                  <span className="text-[10px] text-slate-500 italic truncate max-w-[160px]">
+                                    • {readingText.trim()}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <ChevronDown
+                            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-150 ${
+                              isExpanded ? 'rotate-180 text-blue-600' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {/* Expanded Item Execution Body */}
+                        {isExpanded && (
+                          <div className="px-3.5 pb-4 pt-1 space-y-3 border-t border-slate-100/80 animate-in fade-in">
+                            {/* Criteria & Template Note */}
+                            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1.5 text-xs">
+                              <div>
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                                  Tiêu chí đạt
+                                </span>
+                                <p className="text-slate-800 font-medium leading-relaxed whitespace-pre-wrap">
+                                  {item.criteria || 'Kiểm tra đúng quy chuẩn vận hành an toàn.'}
+                                </p>
+                              </div>
+                              {item.templateNote && (
+                                <div className="pt-1 border-t border-slate-100 text-[11px] italic text-slate-600 flex items-start gap-1.5">
+                                  <Info className="w-3.5 h-3.5 text-blue-500 shrink-0 mt-0.5 not-italic" />
+                                  <span>{item.templateNote}</span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Big Thumb-Friendly Pass / Fail Buttons */}
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() =>
+                                  updateItemEntry(key, (prev) => ({
+                                    ...prev,
+                                    result: 'pass',
+                                    severity: undefined,
+                                  }))
+                                }
+                                className={`min-h-[48px] px-4 py-2.5 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 transition-all active:scale-97 touch-manipulation cursor-pointer disabled:opacity-70 ${
+                                  validation.result === 'pass'
+                                    ? 'bg-emerald-600 text-white border-emerald-700 shadow-md shadow-emerald-600/20'
+                                    : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                                }`}
+                              >
+                                <CheckCircle2 className="w-5 h-5" />
+                                <span>Đạt</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() =>
+                                  updateItemEntry(key, (prev) => ({
+                                    ...prev,
+                                    result: 'fail',
+                                  }))
+                                }
+                                className={`min-h-[48px] px-4 py-2.5 rounded-2xl font-black text-sm flex items-center justify-center gap-2 border-2 transition-all active:scale-97 touch-manipulation cursor-pointer disabled:opacity-70 ${
+                                  validation.result === 'fail'
+                                    ? 'bg-rose-600 text-white border-rose-700 shadow-md shadow-rose-600/20'
+                                    : 'bg-white text-rose-700 border-rose-200 hover:bg-rose-50'
+                                }`}
+                              >
+                                <XCircle className="w-5 h-5" />
+                                <span>Không đạt</span>
+                              </button>
+                            </div>
+
+                            {/* Safety Severity Picker (Only shown when Safety + Fail) */}
+                            {isSafety && validation.result === 'fail' && (
+                              <div className="p-3 rounded-2xl bg-rose-50/80 border border-rose-200 space-y-2">
+                                <label className="block text-xs font-black text-rose-900">
+                                  Chọn mức độ vi phạm bắt buộc (KC / NT / TD) *
+                                </label>
+                                <div className="grid grid-cols-3 gap-2">
+                                  {(['KC', 'NT', 'TD'] as SafetySeverityCode[]).map((code) => {
+                                    const def = SAFETY_SEVERITY_LEVELS[code];
+                                    const selected = severity === code;
+                                    return (
+                                      <button
+                                        key={code}
+                                        type="button"
+                                        disabled={!canEdit}
+                                        onClick={() =>
+                                          updateItemEntry(key, (prev) => ({
+                                            ...prev,
+                                            result: 'fail',
+                                            severity: code,
+                                          }))
+                                        }
+                                        className={`min-h-[44px] px-2 py-2 rounded-xl font-black text-xs border-2 transition-all active:scale-97 touch-manipulation cursor-pointer disabled:opacity-70 ${
+                                          selected
+                                            ? code === 'KC'
+                                              ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
+                                              : code === 'NT'
+                                              ? 'bg-amber-500 text-white border-amber-600 shadow-sm'
+                                              : 'bg-sky-600 text-white border-sky-700 shadow-sm'
+                                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        <div>{def.code}</div>
+                                        <div className="text-[10px] font-semibold opacity-90">{def.label}</div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {sevDef ? (
+                                  <div className="text-xs font-bold text-rose-900 bg-white px-3 py-2 rounded-xl border border-rose-200">
+                                    Quy định xử lý ({sevDef.code}): {sevDef.description}
+                                  </div>
+                                ) : (
+                                  <div className="text-xs font-semibold text-amber-800">
+                                    Vui lòng chọn 1 mức độ KC / NT / TD.
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Maintenance Fail Reason (Required when Maintenance + Fail) */}
+                            {!isSafety && validation.result === 'fail' && (
+                              <div>
+                                <label className="block text-xs font-black text-rose-900 mb-1">
+                                  Lý do không đạt *
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  disabled={!canEdit}
+                                  value={entry?.reason || ''}
+                                  onChange={(e) =>
+                                    updateItemEntry(key, (prev) => ({
+                                      ...prev,
+                                      result: 'fail',
+                                      reason: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Mô tả lỗi phát hiện hoặc nguyên nhân chưa đạt..."
+                                  className="w-full px-3.5 py-2.5 rounded-xl border border-rose-300 bg-white text-xs sm:text-sm focus:ring-2 focus:ring-rose-500 disabled:opacity-70"
+                                />
+                              </div>
+                            )}
+
+                            {/* Free-text measurement / note field */}
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 mb-1">
+                                Giá trị đo / ghi chú
+                              </label>
+                              <input
+                                type="text"
+                                disabled={!canEdit}
+                                value={readingText}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  updateItemEntry(key, (prev) => ({
+                                    ...prev,
+                                    value: val,
+                                    note: val,
+                                  }));
+                                }}
+                                placeholder="VD: 220V / 4.2A / Đã siết chặt bu-lông..."
+                                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm focus:ring-2 focus:ring-blue-500 disabled:opacity-70"
+                              />
+                            </div>
+
+                            {/* Soft Warning if Failed without any Photo */}
+                            {validation.result === 'fail' && itemPhotos.length === 0 && (
+                              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-center gap-2">
+                                <Camera className="w-4 h-4 text-amber-600 shrink-0" />
+                                <span>
+                                  Khuyến nghị chụp thêm ít nhất 1 ảnh minh họa cho hạng mục Không đạt (không bắt buộc).
+                                </span>
+                              </div>
+                            )}
+
+                            {/* Item Camera & Photo Gallery (Max 3 photos / item) */}
+                            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2.5">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                                  <Camera className="w-4 h-4 text-blue-600" />
+                                  <span>Ảnh hạng mục ({itemPhotos.length}/{MAX_PHOTOS_PER_ITEM})</span>
+                                </span>
+
+                                {canEdit && itemPhotos.length < MAX_PHOTOS_PER_ITEM && (
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={isUploadingThis}
+                                      onClick={() => triggerItemCamera(key)}
+                                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all touch-manipulation cursor-pointer disabled:opacity-50"
+                                    >
+                                      {isUploadingThis ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Camera className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>Chụp ảnh</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isUploadingThis}
+                                      onClick={() => triggerItemLibrary(key)}
+                                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all touch-manipulation cursor-pointer disabled:opacity-50"
+                                    >
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                      <span>Chọn ảnh</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+
+                              {itemPhotos.length > 0 ? (
+                                <div className="grid grid-cols-3 gap-2">
+                                  {itemPhotos.map((photo) => {
+                                    const canDeleteThis =
+                                      canEdit && (isAdmin || photo.takenBy === userProfile?.uid);
+                                    return (
+                                      <div
+                                        key={photo.id}
+                                        className="relative aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100 group"
+                                      >
+                                        <img
+                                          src={photo.dataUrl}
+                                          alt={`Checklist ${key}`}
+                                          onClick={() => setPreviewPhoto(photo)}
+                                          className="w-full h-full object-cover cursor-pointer"
+                                        />
+                                        <div className="absolute top-1 right-1 flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewPhoto(photo)}
+                                            className="p-1.5 rounded-lg bg-slate-900/60 text-white hover:bg-slate-900"
+                                            title="Xem ảnh"
+                                          >
+                                            <Eye className="w-3 h-3" />
+                                          </button>
+                                          {canDeleteThis && (
+                                            <button
+                                              type="button"
+                                              disabled={deletingPhotoId === photo.id}
+                                              onClick={() => handleDeleteItemPhoto(photo)}
+                                              className="p-1.5 rounded-lg bg-rose-600/85 text-white hover:bg-rose-700 disabled:opacity-50"
+                                              title="Xóa ảnh"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-slate-400">
+                                  Chưa có ảnh cho hạng mục này (tối đa {MAX_PHOTOS_PER_ITEM} ảnh).
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 5. SUBMIT FOR APPROVAL FOOTER ACTION */}
+      {showSubmitFooter && (
+        <div className="p-4 bg-white border-t border-slate-200 space-y-2">
+          {!stats.allValid && (
+            <p className="text-xs text-slate-500 text-center">
+              Cần đánh giá đủ <strong>{stats.total}/{stats.total}</strong> mục và điền đủ thông tin cho mọi mục &quot;Không đạt&quot; trước khi gửi duyệt.
+            </p>
+          )}
+          <button
+            type="button"
+            disabled={!stats.allValid || isSubmittingApproval}
+            onClick={handleTriggerSubmit}
+            className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-98 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-600/20 disabled:shadow-none transition-all touch-manipulation cursor-pointer disabled:cursor-not-allowed"
+          >
+            {isSubmittingApproval ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <Send className="w-4 h-4" />
+            )}
+            <span>
+              {isSubmittingApproval ? 'Đang gửi duyệt...' : 'Gửi duyệt'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Fullscreen Photo Preview Modal */}
+      {previewPhoto && (
+        <div
+          className="fixed inset-0 z-70 bg-slate-950/90 flex flex-col items-center justify-center p-4 animate-in fade-in"
+          onClick={() => setPreviewPhoto(null)}
+        >
+          <div className="w-full max-w-2xl flex items-center justify-between text-white mb-3">
+            <div className="text-xs">
+              <div className="font-bold">Ảnh hạng mục #{previewPhoto.itemNo}</div>
+              <div className="text-slate-300">
+                {previewPhoto.takenByName} • {formatRelativeTime(previewPhoto.takenAt)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPreviewPhoto(null)}
+              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <img
+            src={previewPhoto.dataUrl}
+            alt="Checklist preview"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[80vh] max-w-full rounded-2xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
+    </div>
+  );
+};

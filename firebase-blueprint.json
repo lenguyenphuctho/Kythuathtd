@@ -93,6 +93,11 @@
         "externalCost": { "type": "number" },
         "costNote": { "type": "string" },
         "planId": { "type": "string" },
+        "planType": { "type": "string", "enum": ["maintenance", "safety"] },
+        "checklistResults": { "type": "object" },
+        "checklistSnapshot": { "type": "array" },
+        "checklistSummary": { "type": "object" },
+        "templateVersion": { "type": "number" },
         "selfCreated": { "type": "boolean" },
         "createdBy": { "type": "string" },
         "canceledReason": { "type": "string" }
@@ -106,13 +111,32 @@
       "properties": {
         "id": { "type": "string" },
         "workOrderId": { "type": "string" },
-        "kind": { "type": "string", "enum": ["before", "after"] },
+        "kind": { "type": "string", "enum": ["before", "after", "checklist"] },
+        "itemNo": { "type": "string" },
         "dataUrl": { "type": "string" },
         "takenBy": { "type": "string" },
         "takenByName": { "type": "string" },
         "takenAt": { "type": "string" }
       },
       "required": ["workOrderId", "kind", "dataUrl", "takenBy", "takenAt"]
+    },
+    "WorkOrderVideo": {
+      "title": "WorkOrderVideo",
+      "description": "Video attachment stored in admin Google Drive via resumable upload",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "workOrderId": { "type": "string" },
+        "phase": { "type": "string", "enum": ["before", "after"] },
+        "driveFileId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "size": { "type": "number" },
+        "uploadedBy": { "type": "string" },
+        "uploadedByName": { "type": "string" },
+        "uploadedAt": { "type": "string" },
+        "webViewLink": { "type": "string" }
+      },
+      "required": ["workOrderId", "driveFileId", "fileName", "size", "uploadedBy", "uploadedByName", "uploadedAt", "webViewLink"]
     },
     "WorkOrderComment": {
       "title": "WorkOrderComment",
@@ -203,13 +227,15 @@
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
+        "planType": { "type": "string", "enum": ["maintenance", "safety"] },
         "equipmentId": { "type": "string" },
         "electricalAssetId": { "type": "string" },
         "locationId": { "type": "string" },
-        "frequencyType": { "type": "string", "enum": ["ngay", "tuan", "thang", "quy", "nam"] },
+        "frequencyType": { "type": "string", "enum": ["ngay", "tuan", "thang", "quy", "nam", "biweekly_mon_2_4"] },
         "frequencyValue": { "type": "number" },
         "nextDue": { "type": "string" },
         "assigneeId": { "type": "string" },
+        "checklistMode": { "type": "string", "enum": ["template", "manual"] },
         "checklist": { "type": "array" },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string" }
@@ -230,6 +256,39 @@
         "createdAt": { "type": "string" }
       },
       "required": ["planId", "workOrderId", "doneAt", "doneBy", "result"]
+    },
+    "PpmTemplate": {
+      "title": "PpmTemplate",
+      "description": "Shared maintenance or safety checklist template",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["maintenance", "safety"] },
+        "type": { "type": "string", "enum": ["maintenance", "safety"] },
+        "version": { "type": "number" },
+        "fileName": { "type": "string" },
+        "items": { "type": "array" },
+        "updatedBy": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["type", "version", "fileName", "items", "updatedBy", "updatedAt"]
+    },
+    "PpmTemplateVersion": {
+      "title": "PpmTemplateVersion",
+      "description": "Archived snapshot of previous PPM checklist template version",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["maintenance", "safety"] },
+        "type": { "type": "string", "enum": ["maintenance", "safety"] },
+        "version": { "type": "number" },
+        "fileName": { "type": "string" },
+        "items": { "type": "array" },
+        "updatedBy": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "archivedAt": { "type": "string" }
+      },
+      "required": ["type", "version", "items", "updatedAt"]
     },
     "CostEntry": {
       "title": "CostEntry",
@@ -342,6 +401,10 @@
       "schema": "WorkOrderPhoto",
       "description": "Compressed before and after task photos"
     },
+    "/workOrderVideos/{videoId}": {
+      "schema": "WorkOrderVideo",
+      "description": "Work order videos stored on admin Google Drive"
+    },
     "/workOrderComments/{commentId}": {
       "schema": "WorkOrderComment",
       "description": "Comments and discussion regarding a work order"
@@ -369,6 +432,14 @@
     "/maintenanceLogs/{logId}": {
       "schema": "MaintenanceLog",
       "description": "Completed maintenance records"
+    },
+    "/ppmTemplates/{templateId}": {
+      "schema": "PpmTemplate",
+      "description": "Shared checklist templates for maintenance and safety"
+    },
+    "/ppmTemplates/{templateId}/versions/{versionId}": {
+      "schema": "PpmTemplateVersion",
+      "description": "Up to 10 archived versions per template"
     },
     "/costEntries/{costId}": {
       "schema": "CostEntry",

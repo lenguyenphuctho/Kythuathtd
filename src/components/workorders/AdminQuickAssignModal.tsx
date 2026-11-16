@@ -8,6 +8,7 @@ export interface AdminQuickAssignModalProps {
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   technicians: UserProfile[];
+  allUsers?: UserProfile[];
   allowedUsers?: AllowedUser[];
   workOrders: WorkOrder[];
   targetWorkOrder?: WorkOrder | null;
@@ -21,6 +22,7 @@ export const AdminQuickAssignModal: React.FC<AdminQuickAssignModalProps> = ({
   locations,
   equipmentList,
   technicians,
+  allUsers,
   allowedUsers = [],
   workOrders,
   targetWorkOrder,
@@ -35,6 +37,7 @@ export const AdminQuickAssignModal: React.FC<AdminQuickAssignModalProps> = ({
       locations={locations}
       equipmentList={equipmentList}
       technicians={technicians}
+      allUsers={allUsers}
       allowedUsers={allowedUsers}
       workOrders={workOrders}
       targetWorkOrder={targetWorkOrder}

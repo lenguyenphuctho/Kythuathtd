@@ -39,6 +39,8 @@ import {
   InventoryItem,
   InventoryTransaction,
   MaintenancePlan,
+  MaintenancePlanType,
+  PpmTemplate,
   MaintenanceLog,
   CostEntry,
   WorkOrderMaterial,
@@ -48,6 +50,7 @@ import {
   AllowedUser,
   AccessRequest,
   isWorkOrderCompleted,
+  getEffectiveTechnicians,
 } from './types';
 import { checkAndGenerateMaintenanceWorkOrders } from './utils/maintenanceUtils';
 import {
@@ -153,6 +156,7 @@ function MainApp() {
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [inventoryTransactions, setInventoryTransactions] = useState<InventoryTransaction[]>([]);
   const [maintenancePlans, setMaintenancePlans] = useState<MaintenancePlan[]>([]);
+  const [ppmTemplates, setPpmTemplates] = useState<Partial<Record<MaintenancePlanType, PpmTemplate>>>({});
   const [maintenanceLogs, setMaintenanceLogs] = useState<MaintenanceLog[]>([]);
   const [hasCheckedAutoMaintenance, setHasCheckedAutoMaintenance] = useState(false);
   const [costEntries, setCostEntries] = useState<CostEntry[]>([]);
@@ -594,6 +598,28 @@ function MainApp() {
       );
     }
 
+    // 8b. PPM Checklist Templates (admin, tech & viewer)
+    let unsubPpmTemplates = () => {};
+    if (isAdmin || isTechnician || isViewer) {
+      unsubPpmTemplates = onSnapshot(
+        collection(db, 'ppmTemplates'),
+        (snap) => {
+          const nextMap: Partial<Record<MaintenancePlanType, PpmTemplate>> = {};
+          snap.docs.forEach((d) => {
+            const data = d.data() as PpmTemplate;
+            const key = (d.id === 'safety' ? 'safety' : 'maintenance') as MaintenancePlanType;
+            nextMap[key] = { ...data, id: key, type: key };
+          });
+          setPpmTemplates(nextMap);
+        },
+        (err) => {
+          if (auth.currentUser) {
+            handleFirestoreError(err, OperationType.GET, 'ppmTemplates');
+          }
+        }
+      );
+    }
+
     // 9. Cost Entries (Admin only)
     let unsubCosts = () => {};
     if (isAdmin) {
@@ -690,6 +716,7 @@ function MainApp() {
       unsubTransactions();
       unsubPlans();
       unsubLogs();
+      unsubPpmTemplates();
       unsubCosts();
       unsubAllMaterials();
       unsubElectricalAssets();
@@ -704,7 +731,7 @@ function MainApp() {
     if (hasCheckedAutoMaintenance || maintenancePlans.length === 0) return;
 
     setHasCheckedAutoMaintenance(true);
-    checkAndGenerateMaintenanceWorkOrders(maintenancePlans, workOrders, userProfile)
+    checkAndGenerateMaintenanceWorkOrders(maintenancePlans, workOrders, userProfile, ppmTemplates)
       .then((count) => {
         if (count > 0) {
           addToast('info', `Hệ thống vừa tự động lập ${count} phiếu bảo dưỡng định kỳ đến hạn.`);
@@ -825,7 +852,7 @@ function MainApp() {
     );
   }
 
-  const technicians = users.filter((u) => u.role === 'technician' || u.role === 'admin');
+  const technicians = getEffectiveTechnicians(users, allowedUsers);
   const lowStockCount = inventoryItems.filter((i) => i.active && i.qty <= i.minQty).length;
   const pendingRequestsCount = accessRequests.filter((r) => r.status === 'pending').length;
 
@@ -1019,6 +1046,7 @@ function MainApp() {
               locations={locations}
               equipmentList={equipmentList}
               technicians={technicians}
+              allUsers={users}
               allowedUsers={allowedUsers}
               inventoryItems={inventoryItems}
               initialStatusFilter={workOrderInitialStatus}
@@ -1033,6 +1061,7 @@ function MainApp() {
             (userProfile?.role === 'technician' || (isAdmin && adminViewAsTech)) ? (
               <TechnicianMaintenanceView
                 workOrders={workOrders}
+                ppmTemplates={ppmTemplates}
                 equipmentList={equipmentList}
                 locations={locations}
                 initialSubTab={maintenanceInitialSubTab}
@@ -1045,8 +1074,10 @@ function MainApp() {
             ) : (
               <MaintenanceView
                 plans={maintenancePlans}
+                ppmTemplates={ppmTemplates}
                 locations={locations}
                 equipmentList={equipmentList}
+                electricalAssets={electricalAssets}
                 technicians={technicians}
                 workOrders={workOrders}
                 onSuccessToast={(msg) => addToast('success', msg)}
@@ -1219,6 +1250,8 @@ function MainApp() {
           locations={locations}
           equipmentList={equipmentList}
           technicians={technicians}
+          allUsers={users}
+          allowedUsers={allowedUsers}
           electricalAssets={electricalAssets}
           defaultElectricalAssetId={quickCreateElectricalAssetId}
           onClose={() => {
@@ -1256,6 +1289,7 @@ function MainApp() {
           locations={locations}
           equipmentList={equipmentList}
           technicians={technicians}
+          allUsers={users}
           allowedUsers={allowedUsers}
           inventoryItems={inventoryItems}
           onClose={() => {
@@ -1308,6 +1342,7 @@ function MainApp() {
           locations={locations}
           equipmentList={equipmentList}
           technicians={technicians}
+          allUsers={users}
           allowedUsers={allowedUsers}
           workOrders={workOrders}
           targetWorkOrder={adminQuickAssignTarget}
@@ -1330,7 +1365,7 @@ function MainApp() {
             setAdminZaloTech(null);
           }}
           workOrder={adminZaloTarget}
-          technician={adminZaloTech || technicians.find((t) => t.uid === adminZaloTarget.assigneeId) || null}
+          technician={adminZaloTech || users.find((t) => t.uid === adminZaloTarget.assigneeId) || null}
           location={locations.find((l) => l.id === adminZaloTarget.locationId) || null}
           equipment={adminZaloTarget.equipmentId ? equipmentList.find((e) => e.id === adminZaloTarget.equipmentId) || null : null}
           type="assign"

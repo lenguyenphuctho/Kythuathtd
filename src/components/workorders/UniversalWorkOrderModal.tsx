@@ -64,6 +64,7 @@ export interface UniversalWorkOrderModalProps {
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   technicians: UserProfile[];
+  allUsers?: UserProfile[];
   allowedUsers?: AllowedUser[];
   workOrders?: WorkOrder[];
   electricalAssets?: ElectricalAsset[];
@@ -83,6 +84,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
   locations,
   equipmentList,
   technicians,
+  allUsers,
   allowedUsers = [],
   workOrders = [],
   electricalAssets = [],
@@ -171,10 +173,15 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
     }
   }, [isRequester, availableLocations, locationId]);
 
-  // Dynamic Assignable Staff (technicians and admins)
+  // Dynamic Assignable Staff (technicians and admins from allowedUsers)
+  const staffUsers = useMemo(
+    () => (allUsers && allUsers.length > 0 ? allUsers : technicians),
+    [allUsers, technicians]
+  );
+
   const assignableStaff: AssignableStaff[] = useMemo(() => {
-    return getAssignableStaffList(technicians, allowedUsers);
-  }, [technicians, allowedUsers]);
+    return getAssignableStaffList(staffUsers, allowedUsers);
+  }, [staffUsers, allowedUsers]);
 
   // First staff member with uid
   const firstAvailableStaffUid = useMemo(() => {
@@ -189,14 +196,16 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
 
   // Selected Assignee UIDs (for 'people' choice: 1 or multiple, Requirement 1 & 2)
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>(() => {
+    const validUidSet = new Set(assignableStaff.map((s) => s.uid).filter(Boolean) as string[]);
     if (targetWorkOrder) {
       if (targetWorkOrder.assigneeType === 'team') return [];
-      if (targetWorkOrder.assigneeIds && targetWorkOrder.assigneeIds.length > 0) {
-        return targetWorkOrder.assigneeIds;
-      }
-      if (targetWorkOrder.assigneeId) {
-        return [targetWorkOrder.assigneeId];
-      }
+      const rawIds =
+        targetWorkOrder.assigneeIds && targetWorkOrder.assigneeIds.length > 0
+          ? targetWorkOrder.assigneeIds
+          : targetWorkOrder.assigneeId
+          ? [targetWorkOrder.assigneeId]
+          : [];
+      return rawIds.filter((id) => validUidSet.has(id));
     }
     const defaultUid = assignableStaff.find((s) => s.hasLoggedIn && s.uid)?.uid;
     return defaultUid ? [defaultUid] : [];
@@ -275,12 +284,20 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         setSelectedUserIds([]);
       } else {
         setAssigneeChoice('people');
-        if (targetWorkOrder.assigneeIds && targetWorkOrder.assigneeIds.length > 0) {
-          setSelectedUserIds(targetWorkOrder.assigneeIds);
-        } else if (targetWorkOrder.assigneeId) {
-          setSelectedUserIds([targetWorkOrder.assigneeId]);
-        } else if (firstAvailableStaffUid) {
+        const validUidSet = new Set(assignableStaff.map((s) => s.uid).filter(Boolean) as string[]);
+        const rawIds =
+          targetWorkOrder.assigneeIds && targetWorkOrder.assigneeIds.length > 0
+            ? targetWorkOrder.assigneeIds
+            : targetWorkOrder.assigneeId
+            ? [targetWorkOrder.assigneeId]
+            : [];
+        const validIds = rawIds.filter((id) => validUidSet.has(id));
+        if (validIds.length > 0) {
+          setSelectedUserIds(validIds);
+        } else if (rawIds.length === 0 && firstAvailableStaffUid) {
           setSelectedUserIds([firstAvailableStaffUid]);
+        } else {
+          setSelectedUserIds([]);
         }
       }
       if (targetWorkOrder.dueDate) {
@@ -288,7 +305,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         setCustomDueDate(targetWorkOrder.dueDate.split('T')[0]);
       }
     }
-  }, [targetWorkOrder, locations, firstAvailableStaffUid]);
+  }, [targetWorkOrder, locations, firstAvailableStaffUid, assignableStaff]);
 
   // Compute workload for each staff (number of active jobs)
   const techWorkloadMap = useMemo(() => {
@@ -449,30 +466,33 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           assignedTechObj = null;
         } else {
           // 'people'
-          if (selectedUserIds.length === 0) {
+          const validSelectedUserIds = selectedUserIds.filter((id) =>
+            assignableStaff.some((s) => s.uid === id)
+          );
+          if (validSelectedUserIds.length === 0) {
             onError('Vui lòng chọn ít nhất một người phụ trách hoặc chọn Cả phòng');
             setIsSubmitting(false);
             return;
           }
-          const selectedStaffObjs = selectedUserIds
+          const selectedStaffObjs = validSelectedUserIds
             .map((id) => assignableStaff.find((s) => s.uid === id))
             .filter(Boolean);
           const names = selectedStaffObjs.map((s) => s!.displayName);
 
-          if (selectedUserIds.length === 1) {
+          if (validSelectedUserIds.length === 1) {
             finalAssigneeType = 'single';
-            finalAssigneeIds = selectedUserIds;
-            finalAssigneeId = selectedUserIds[0];
+            finalAssigneeIds = validSelectedUserIds;
+            finalAssigneeId = validSelectedUserIds[0];
             finalAssigneeName = names[0] || '';
             finalAssignedAt = now;
-            assignedTechObj = technicians.find((t) => t.uid === finalAssigneeId) || null;
+            assignedTechObj = staffUsers.find((t) => t.uid === finalAssigneeId) || null;
           } else {
             finalAssigneeType = 'multiple';
-            finalAssigneeIds = selectedUserIds;
-            finalAssigneeId = selectedUserIds[0];
+            finalAssigneeIds = validSelectedUserIds;
+            finalAssigneeId = validSelectedUserIds[0];
             finalAssigneeName = names.join(', ');
             finalAssignedAt = now;
-            assignedTechObj = technicians.find((t) => t.uid === finalAssigneeId) || null;
+            assignedTechObj = staffUsers.find((t) => t.uid === finalAssigneeId) || null;
           }
         }
       }

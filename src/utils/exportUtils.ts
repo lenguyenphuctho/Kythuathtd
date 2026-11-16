@@ -5,6 +5,7 @@ import {
   CompanySettings,
   WorkOrder,
   WorkOrderMaterial,
+  WorkOrderVideo,
   ChecklistResultItem,
   CostEntry,
   InventoryItem,
@@ -50,6 +51,7 @@ export interface WorkOrderSlipOptions {
   locationName?: string;
   equipmentName?: string;
   materials?: WorkOrderMaterial[];
+  videos?: WorkOrderVideo[];
   checklist?: ChecklistResultItem[];
   technicianName?: string;
 }
@@ -631,6 +633,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
     locationName = 'Chưa xác định',
     equipmentName = 'Chung tòa nhà',
     materials = [],
+    videos = [],
     checklist = [],
     technicianName = 'Chưa phân công',
   } = options;
@@ -908,6 +911,83 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
           data.cell.styles.font = 'BeVietnamPro';
           data.cell.styles.fontStyle = 'bold';
           data.cell.styles.fillColor = [241, 245, 249];
+        }
+      },
+    });
+
+    startY = (doc as any).lastAutoTable.finalY + 6;
+  }
+
+  // 6b. Video Attachments Table (Grouped Before / After + Drive Link)
+  if (videos.length > 0) {
+    if (startY > pageHeight - 45) {
+      doc.addPage();
+      startY = 20;
+    }
+
+    doc.setFont('BeVietnamPro', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(30, 41, 59);
+    doc.text('Video hiện trường đính kèm (Google Drive):', 15, startY);
+    startY += 4;
+
+    const beforeVideos = videos.filter((v) => v.phase === 'before');
+    const afterVideos = videos.filter((v) => v.phase === 'after');
+    const otherVideos = videos.filter((v) => v.phase !== 'before' && v.phase !== 'after');
+
+    const orderedVideos: Array<{ groupLabel: string; video: WorkOrderVideo }> = [
+      ...beforeVideos.map((video) => ({ groupLabel: 'Trước khi làm', video })),
+      ...afterVideos.map((video) => ({ groupLabel: 'Sau khi làm', video })),
+      ...otherVideos.map((video) => ({ groupLabel: 'Chưa phân loại', video })),
+    ];
+
+    const videoHeaders = ['Nhóm', 'Tên tệp video', 'Người tải & Thời gian', 'Liên kết Google Drive'];
+    const videoLinks: string[] = [];
+    const videoRows = orderedVideos.map(({ groupLabel, video }) => {
+      const link =
+        video.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(video.driveFileId)}/view`;
+      videoLinks.push(link);
+      const sizeMb = video.size > 0 ? `${(video.size / (1024 * 1024)).toFixed(1)} MB` : '';
+      return [
+        groupLabel,
+        sizeMb ? `${video.fileName} (${sizeMb})` : video.fileName,
+        `${video.uploadedByName || 'Thành viên'}\n${formatDateTime(video.uploadedAt)}`,
+        link,
+      ];
+    });
+
+    autoTable(doc, {
+      startY,
+      head: [videoHeaders],
+      body: videoRows,
+      theme: 'grid',
+      margin: { left: 15, right: 15 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontSize: 7.5,
+        cellPadding: 2,
+        lineColor: [226, 232, 240],
+        overflow: 'linebreak',
+      },
+      headStyles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'bold',
+        fillColor: [37, 99, 235],
+        textColor: [255, 255, 255],
+        halign: 'center',
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 26, fontStyle: 'bold' },
+        1: { cellWidth: 50 },
+        2: { cellWidth: 38 },
+        3: { textColor: [37, 99, 235] },
+      },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 3) {
+          const url = videoLinks[data.row.index];
+          if (url) {
+            doc.link(data.cell.x, data.cell.y, data.cell.width, data.cell.height, { url });
+          }
         }
       },
     });

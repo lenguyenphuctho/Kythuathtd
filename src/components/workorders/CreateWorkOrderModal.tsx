@@ -18,6 +18,7 @@ export interface CreateWorkOrderModalProps {
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   technicians?: UserProfile[];
+  allUsers?: UserProfile[];
   allowedUsers?: AllowedUser[];
   electricalAssets?: ElectricalAsset[];
   defaultElectricalAssetId?: string;
@@ -34,6 +35,7 @@ export const CreateWorkOrderModal: React.FC<CreateWorkOrderModalProps> = ({
   locations,
   equipmentList,
   technicians = [],
+  allUsers,
   allowedUsers = [],
   electricalAssets = [],
   defaultElectricalAssetId = '',
@@ -51,6 +53,7 @@ export const CreateWorkOrderModal: React.FC<CreateWorkOrderModalProps> = ({
       locations={locations}
       equipmentList={equipmentList}
       technicians={technicians}
+      allUsers={allUsers}
       allowedUsers={allowedUsers}
       electricalAssets={electricalAssets}
       defaultElectricalAssetId={defaultElectricalAssetId}

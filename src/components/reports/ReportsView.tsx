@@ -42,10 +42,12 @@ import {
   getWorkOrderAssigneeDisplay,
   isWorkOrderAssignedTo,
   getDisplayStatus,
+  getPlanType,
   WorkOrderRequestOrigin,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { formatVND, formatDate, formatDateTime } from '../../utils/formatters';
+import { getFrequencyLabel, getPlanTypeLabel } from '../../utils/maintenanceUtils';
 import {
   exportToExcel,
   exportToPdf,
@@ -579,8 +581,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       const onTimeRatio = logs.length > 0 ? 100 : 0;
 
       return [
-        p.title,
-        `${p.frequencyValue} ${p.frequencyType}`,
+        `[${getPlanTypeLabel(getPlanType(p))}] ${p.title}`,
+        getFrequencyLabel(p.frequencyType, p.frequencyValue),
         loc?.name || 'Chưa gán',
         formatDate(p.nextDue),
         p.active ? 'Đang thực hiện' : 'Tạm dừng',
@@ -1112,7 +1114,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           }`}
         >
           <CalendarCheck className="w-4 h-4" />
-          <span>4. Bảo dưỡng định kỳ</span>
+          <span>4. Bảo dưỡng &amp; An toàn</span>
         </button>
 
         <button

@@ -4,19 +4,24 @@ import {
   LocationItem,
   EquipmentItem,
   UserProfile,
+  AllowedUser,
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
+  hasNonTechnicalAssignee,
   isWorkOrderCompleted,
 } from '../../types';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
-import { MapPin, Cpu, Clock, User, AlertCircle, FileText, Wrench, Store, Users, Building } from 'lucide-react';
+import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
+import { MapPin, Cpu, Clock, User, AlertCircle, AlertTriangle, FileText, Wrench, Store, Users, Building, CheckSquare } from 'lucide-react';
 
 interface WorkOrderCardProps {
   workOrder: WorkOrder;
   location?: LocationItem;
   equipment?: EquipmentItem;
   technicians?: UserProfile[];
+  allUsers?: UserProfile[];
+  allowedUsers?: AllowedUser[];
   onClick: () => void;
 }
 
@@ -25,6 +30,8 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
   location,
   equipment,
   technicians,
+  allUsers,
+  allowedUsers,
   onClick,
 }) => {
   const isOverdue =
@@ -33,7 +40,10 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
     new Date(workOrder.dueDate).getTime() < Date.now();
 
   const origin = getWorkOrderOrigin(workOrder);
-  const assigneeDisplay = getWorkOrderAssigneeDisplay(workOrder, technicians);
+  const displayUsers = allUsers && allUsers.length > 0 ? allUsers : technicians;
+  const assigneeDisplay = getWorkOrderAssigneeDisplay(workOrder, displayUsers);
+  const isNonTechAssignee = hasNonTechnicalAssignee(workOrder, displayUsers, allowedUsers);
+  const checklistBadge = getUnifiedChecklistBadgeInfo(workOrder);
 
   return (
     <div
@@ -64,6 +74,24 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
             </span>
           )}
           <PriorityBadge priority={workOrder.priority} />
+          {checklistBadge.isTemplate && checklistBadge.totalCount > 0 && (
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] font-mono font-bold px-2 py-0.5 rounded-md border ${
+                checklistBadge.doneCount === checklistBadge.totalCount
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+              }`}
+              title="Tiến độ checklist"
+            >
+              <CheckSquare className="w-3 h-3" />
+              <span>{checklistBadge.doneCount}/{checklistBadge.totalCount}</span>
+            </span>
+          )}
+          {checklistBadge.hasKC && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-black bg-rose-600 text-white shadow-2xs">
+              KC
+            </span>
+          )}
         </div>
         <StatusBadge status={workOrder.status} workOrder={workOrder} />
       </div>
@@ -125,6 +153,12 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
           <span className="font-medium text-slate-700 truncate max-w-[150px]" title={assigneeDisplay}>
             {assigneeDisplay}
           </span>
+          {isNonTechAssignee && (
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
+              <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+              <span>Người này không còn vai trò kỹ thuật</span>
+            </span>
+          )}
           <AcknowledgmentBadge workOrder={workOrder} compact />
         </div>
 

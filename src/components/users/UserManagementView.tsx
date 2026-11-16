@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Users,
   Shield,
@@ -77,6 +77,52 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   // Migration running state
   const [isMigrating, setIsMigrating] = useState(false);
 
+  // Tự động rà soát & đồng bộ một lần khi Admin mở trang Quản lý người dùng
+  const hasAutoSyncedRef = useRef(false);
+  useEffect(() => {
+    if (hasAutoSyncedRef.current) return;
+    if (!currentAdmin || allowedUsers.length === 0 || users.length === 0) return;
+
+    hasAutoSyncedRef.current = true;
+    const rootEmailLower = ROOT_ADMIN_EMAIL.toLowerCase().trim();
+
+    const syncMismatchedUsers = async () => {
+      let syncedCount = 0;
+
+      for (const allowed of allowedUsers) {
+        const allowedEmail = allowed.email.toLowerCase().trim();
+        const isRoot = allowedEmail === rootEmailLower;
+        const expectedRole: UserRole = isRoot ? 'admin' : allowed.role;
+        const expectedDisabled = isRoot ? false : allowed.active === false;
+
+        const matchingUsers = users.filter(
+          (u) => u.email.toLowerCase().trim() === allowedEmail
+        );
+
+        for (const targetUser of matchingUsers) {
+          const currentDisabled = Boolean(targetUser.disabled);
+          if (targetUser.role !== expectedRole || currentDisabled !== expectedDisabled) {
+            try {
+              await updateDoc(doc(db, 'users', targetUser.uid), {
+                role: expectedRole,
+                disabled: expectedDisabled,
+              });
+              syncedCount++;
+            } catch (err) {
+              console.warn(`Không thể đồng bộ hồ sơ users cho ${allowedEmail} (${targetUser.uid}):`, err);
+            }
+          }
+        }
+      }
+
+      if (syncedCount > 0) {
+        onSuccessToast(`Đã tự động đồng bộ vai trò/trạng thái cho ${syncedCount} tài khoản từ danh sách cấp quyền`);
+      }
+    };
+
+    void syncMismatchedUsers();
+  }, [allowedUsers, users, currentAdmin, onSuccessToast]);
+
   const pendingRequests = (accessRequests || []).filter((r) => r.status === 'pending');
 
   const handleCopyEmail = (email: string) => {
@@ -124,12 +170,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       });
 
       // 3. Update user profile if exists
-      const targetUser = users.find((u) => u.email.toLowerCase() === targetEmail);
-      if (targetUser) {
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
+      for (const targetUser of matchingUsers) {
         await updateDoc(doc(db, 'users', targetUser.uid), {
           role: 'requester',
           disabled: false,
-        }).catch(() => {});
+        }).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ users cho ${targetEmail}:`, syncErr);
+        });
       }
 
       onSuccessToast(`Đã duyệt cấp quyền Người yêu cầu (${approveLocationIds.length} vị trí) cho ${targetEmail}`);
@@ -194,12 +242,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       });
 
       // 3. Update user profile if exists
-      const targetUser = users.find((u) => u.email.toLowerCase() === targetEmail);
-      if (targetUser) {
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
+      for (const targetUser of matchingUsers) {
         await updateDoc(doc(db, 'users', targetUser.uid), {
           role: assignedRole,
           disabled: false,
-        }).catch(() => {});
+        }).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ users cho ${targetEmail}:`, syncErr);
+        });
       }
 
       const roleLabel =
@@ -280,28 +330,34 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   // Handle Role change in allowlist & user doc
   const handleRoleChange = async (email: string, newRole: UserRole) => {
-    if (email.toLowerCase() === ROOT_ADMIN_EMAIL.toLowerCase()) {
+    const targetEmail = email.toLowerCase().trim();
+    if (targetEmail === ROOT_ADMIN_EMAIL.toLowerCase()) {
       onError('Không thể thay đổi vai trò của Admin gốc');
       return;
     }
 
     try {
       setIsUpdating(email);
-      await updateDoc(doc(db, 'allowedUsers', email.toLowerCase()), {
+      await updateDoc(doc(db, 'allowedUsers', targetEmail), {
         role: newRole,
       });
 
-      // Also sync user profile if exists
-      const targetUser = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
-      if (targetUser) {
-        await updateDoc(doc(db, 'users', targetUser.uid), {
-          role: newRole,
-        }).catch(() => {});
+      // Đồng bộ trường role (và disabled theo active) trong collection users nếu đã có tài liệu
+      const allowedEntry = allowedUsers.find((a) => a.email.toLowerCase().trim() === targetEmail);
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
+      for (const targetUser of matchingUsers) {
+        const userUpdates: Record<string, any> = { role: newRole };
+        if (allowedEntry !== undefined) {
+          userUpdates.disabled = allowedEntry.active === false;
+        }
+        await updateDoc(doc(db, 'users', targetUser.uid), userUpdates).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ role trong users cho ${targetEmail}:`, syncErr);
+        });
       }
 
       onSuccessToast(`Đã đổi vai trò của ${email} sang ${newRole}`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `allowedUsers/${email}`);
+      handleFirestoreError(err, OperationType.UPDATE, `allowedUsers/${targetEmail}`);
       onError('Không thể thay đổi vai trò. Vui lòng kiểm tra quyền admin.');
     } finally {
       setIsUpdating(null);
@@ -310,7 +366,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   // Handle Toggle Active/Disabled in allowlist & user doc
   const handleToggleActive = async (userItem: AllowedUser & { uid?: string }) => {
-    const targetEmail = userItem.email.toLowerCase();
+    const targetEmail = userItem.email.toLowerCase().trim();
 
     // Protection 1: Root admin cannot be disabled
     if (targetEmail === ROOT_ADMIN_EMAIL.toLowerCase()) {
@@ -319,7 +375,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
 
     // Protection 2: Admin cannot disable self
-    if (targetEmail === currentAdmin?.email.toLowerCase()) {
+    if (targetEmail === currentAdmin?.email.toLowerCase().trim()) {
       onError('Bạn không thể tự vô hiệu hóa tài khoản quản trị của chính mình');
       return;
     }
@@ -332,11 +388,18 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         active: newActive,
       });
 
-      // Sync user profile if user has logged in before
-      if (userItem.uid) {
-        await updateDoc(doc(db, 'users', userItem.uid), {
+      // Đồng bộ cả disabled và role trong collection users nếu đã có tài liệu
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
+      const targetUids = new Set<string>(matchingUsers.map((u) => u.uid));
+      if (userItem.uid) targetUids.add(userItem.uid);
+
+      for (const uid of targetUids) {
+        await updateDoc(doc(db, 'users', uid), {
+          role: userItem.role,
           disabled: !newActive,
-        }).catch(() => {});
+        }).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ disabled/role trong users cho ${targetEmail} (${uid}):`, syncErr);
+        });
       }
 
       onSuccessToast(
@@ -388,12 +451,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       await setDoc(doc(db, 'allowedUsers', emailTrimmed), docPayload);
 
       // If user profile already exists in users, update role and enable it
-      const targetUser = users.find((u) => u.email.toLowerCase() === emailTrimmed);
-      if (targetUser) {
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === emailTrimmed);
+      for (const targetUser of matchingUsers) {
         await updateDoc(doc(db, 'users', targetUser.uid), {
           role: newRole,
           disabled: false,
-        }).catch(() => {});
+        }).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ users cho ${emailTrimmed}:`, syncErr);
+        });
       }
 
       onSuccessToast(`Đã thêm ${emailTrimmed} vào danh sách cấp quyền thành công`);

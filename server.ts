@@ -1316,6 +1316,665 @@ app.post('/api/push/clean-expired', async (req: Request, res: Response) => {
 });
 
 // -------------------------------------------------------------
+// GOOGLE DRIVE RESUMABLE VIDEO UPLOAD (0 VND DIRECT BROWSER PUT)
+// -------------------------------------------------------------
+
+const MAX_VIDEO_SIZE_BYTES = 300 * 1024 * 1024; // 300MB
+const MAX_VIDEOS_PER_PHASE = 3;
+const VIDEO_ROOT_FOLDER_NAME = 'KT-CSVC-Video';
+
+type VideoPhase = 'before' | 'after';
+
+function parseVideoPhase(val: unknown): VideoPhase | null {
+  if (val === 'before' || val === 'after') return val;
+  return null;
+}
+
+function getPhaseSubfolderName(phase: VideoPhase): string {
+  return phase === 'before' ? 'Truoc' : 'Sau';
+}
+
+function getPhaseDisplayLabel(phase: VideoPhase): string {
+  return phase === 'before' ? 'Trước khi làm' : 'Sau khi làm';
+}
+
+function getAllowedDriveOrigins(): Set<string> {
+  const origins = new Set<string>([
+    'https://kythuathtd.ai.studio',
+    'https://ais-dev-dykxi5q6uvygtz237axudv-748751659390.asia-northeast1.run.app',
+    'https://ais-pre-dykxi5q6uvygtz237axudv-748751659390.asia-northeast1.run.app',
+  ]);
+  if (process.env.APP_URL) {
+    try {
+      origins.add(new URL(process.env.APP_URL).origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    origins.add('http://localhost:3000');
+    origins.add('http://127.0.0.1:3000');
+  }
+  return origins;
+}
+
+function extractValidatedOrigin(req: Request): string | null {
+  const rawOriginHeader = req.get('origin');
+  const rawRefererHeader = req.get('referer');
+  let candidateOrigin = '';
+
+  if (rawOriginHeader) {
+    try {
+      candidateOrigin = new URL(rawOriginHeader).origin;
+    } catch {
+      return null;
+    }
+  } else if (rawRefererHeader) {
+    try {
+      candidateOrigin = new URL(rawRefererHeader).origin;
+    } catch {
+      return null;
+    }
+  }
+
+  if (!candidateOrigin) return null;
+  const allowed = getAllowedDriveOrigins();
+  return allowed.has(candidateOrigin) ? candidateOrigin : null;
+}
+
+interface VerifiedCallerInfo {
+  approved: boolean;
+  isCallerAdmin: boolean;
+  role: string;
+  displayName: string;
+  errorStatus?: number;
+  errorMessage?: string;
+}
+
+async function verifyApprovedDriveCaller(decoded: DecodedToken, idToken: string): Promise<VerifiedCallerInfo> {
+  if (!decoded.email || decoded.email_verified !== true) {
+    return {
+      approved: false,
+      isCallerAdmin: false,
+      role: 'unknown',
+      displayName: decoded.email || decoded.uid,
+      errorStatus: 403,
+      errorMessage: 'Tài khoản chưa xác minh email, không thể thực hiện thao tác này.',
+    };
+  }
+
+  const callerEmail = decoded.email.toLowerCase().trim();
+  const isRootAdmin = callerEmail === ROOT_ADMIN_EMAIL.toLowerCase();
+
+  let role = isRootAdmin ? 'admin' : '';
+  let displayName = callerEmail;
+  let active = isRootAdmin;
+
+  if (!isRootAdmin) {
+    try {
+      const allowRes = await fetch(`${FIRESTORE_BASE}/allowedUsers/${encodeURIComponent(callerEmail)}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!allowRes.ok) {
+        return {
+          approved: false,
+          isCallerAdmin: false,
+          role: 'unknown',
+          displayName: callerEmail,
+          errorStatus: 403,
+          errorMessage: 'Tài khoản chưa được cấp quyền truy cập hệ thống.',
+        };
+      }
+      const allowDoc = parseFirestoreDoc(await allowRes.json());
+      if (!allowDoc || allowDoc.active !== true) {
+        return {
+          approved: false,
+          isCallerAdmin: false,
+          role: allowDoc?.role || 'unknown',
+          displayName: allowDoc?.name || callerEmail,
+          errorStatus: 403,
+          errorMessage: 'Tài khoản hiện đang bị khóa hoặc chưa được duyệt.',
+        };
+      }
+      role = allowDoc.role || '';
+      displayName = allowDoc.name || callerEmail;
+      active = true;
+    } catch {
+      return {
+        approved: false,
+        isCallerAdmin: false,
+        role: 'unknown',
+        displayName: callerEmail,
+        errorStatus: 500,
+        errorMessage: 'Không thể kiểm tra quyền truy cập của tài khoản.',
+      };
+    }
+  }
+
+  // Check users/{uid} for displayName and disabled status
+  try {
+    const userRes = await fetch(`${FIRESTORE_BASE}/users/${encodeURIComponent(decoded.uid)}`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (userRes.ok) {
+      const userDoc = parseFirestoreDoc(await userRes.json());
+      if (userDoc) {
+        if (userDoc.disabled === true && !isRootAdmin) {
+          return {
+            approved: false,
+            isCallerAdmin: false,
+            role,
+            displayName: userDoc.displayName || displayName,
+            errorStatus: 403,
+            errorMessage: 'Tài khoản đã bị vô hiệu hóa.',
+          };
+        }
+        if (userDoc.displayName) {
+          displayName = userDoc.displayName;
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: fallback to email/allowlist name
+  }
+
+  if (!active || role === 'viewer') {
+    return {
+      approved: false,
+      isCallerAdmin: false,
+      role,
+      displayName,
+      errorStatus: 403,
+      errorMessage: role === 'viewer' ? 'Tài khoản Chỉ xem không có quyền tải video lên.' : 'Tài khoản chưa được duyệt.',
+    };
+  }
+
+  return {
+    approved: true,
+    isCallerAdmin: isRootAdmin || role === 'admin',
+    role,
+    displayName,
+  };
+}
+
+function escapeDriveQueryValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function getAdminDriveAccessToken(): Promise<{ accessToken?: string; errorStatus?: number; errorMessage?: string }> {
+  const clientId = process.env.DRIVE_CLIENT_ID?.trim();
+  const clientSecret = process.env.DRIVE_CLIENT_SECRET?.trim();
+  const refreshToken = process.env.DRIVE_REFRESH_TOKEN?.trim();
+
+  if (
+    !clientId ||
+    !clientSecret ||
+    !refreshToken ||
+    clientId.startsWith('MY_') ||
+    clientSecret.startsWith('MY_') ||
+    refreshToken.startsWith('MY_')
+  ) {
+    return {
+      errorStatus: 503,
+      errorMessage: 'Chưa cấu hình Secrets Google Drive (DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET, DRIVE_REFRESH_TOKEN) trên máy chủ.',
+    };
+  }
+
+  try {
+    const body = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    });
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+
+    const tokenJson: any = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokenJson?.access_token) {
+      const reason = tokenJson?.error_description || tokenJson?.error || `HTTP ${tokenRes.status}`;
+      console.warn('[Drive OAuth] Token exchange failed:', tokenJson?.error || tokenRes.status);
+      return {
+        errorStatus: 502,
+        errorMessage: `Không thể làm mới token Google Drive (${reason}). Kiểm tra lại DRIVE_REFRESH_TOKEN trong Secrets.`,
+      };
+    }
+
+    return { accessToken: tokenJson.access_token };
+  } catch (err: any) {
+    console.warn('[Drive OAuth] Network error during token exchange:', err?.message || String(err));
+    return {
+      errorStatus: 502,
+      errorMessage: 'Lỗi kết nối máy chủ xác thực Google OAuth.',
+    };
+  }
+}
+
+async function findOrCreateDriveFolder(accessToken: string, folderName: string, parentId?: string): Promise<string> {
+  const escaped = escapeDriveQueryValue(folderName);
+  const parentClause = parentId ? ` and '${escapeDriveQueryValue(parentId)}' in parents` : ` and 'root' in parents`;
+  const q = `trashed = false and mimeType = 'application/vnd.google-apps.folder' and name = '${escaped}'${parentClause}`;
+
+  const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`;
+  const searchRes = await fetch(searchUrl, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!searchRes.ok) {
+    const errJson: any = await searchRes.json().catch(() => ({}));
+    throw new Error(errJson?.error?.message || `Tìm thư mục Drive thất bại (${searchRes.status})`);
+  }
+
+  const searchJson: any = await searchRes.json();
+  if (Array.isArray(searchJson?.files) && searchJson.files.length > 0 && searchJson.files[0]?.id) {
+    return searchJson.files[0].id;
+  }
+
+  const createPayload: Record<string, any> = {
+    name: folderName,
+    mimeType: 'application/vnd.google-apps.folder',
+  };
+  if (parentId) {
+    createPayload.parents = [parentId];
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(createPayload),
+  });
+
+  if (!createRes.ok) {
+    const errJson: any = await createRes.json().catch(() => ({}));
+    throw new Error(errJson?.error?.message || `Tạo thư mục Drive "${folderName}" thất bại (${createRes.status})`);
+  }
+
+  const created: any = await createRes.json();
+  if (!created?.id) {
+    throw new Error(`Google Drive không trả về ID thư mục "${folderName}".`);
+  }
+  return created.id;
+}
+
+async function ensureWorkOrderVideoFolder(
+  accessToken: string,
+  workOrder: any,
+  phase: VideoPhase
+): Promise<{ folderId: string; folderPath: string }> {
+  const createdDate = workOrder?.createdAt ? new Date(workOrder.createdAt) : new Date();
+  const refDate = isNaN(createdDate.getTime()) ? new Date() : createdDate;
+  const yearStr = String(refDate.getFullYear());
+  const monthStr = String(refDate.getMonth() + 1).padStart(2, '0');
+  const codeStr = String(workOrder?.code || workOrder?.id || 'UNKNOWN').trim().replace(/[/\\]/g, '-');
+  const phaseFolderName = getPhaseSubfolderName(phase);
+
+  const rootFolderId = await findOrCreateDriveFolder(accessToken, VIDEO_ROOT_FOLDER_NAME);
+  const yearFolderId = await findOrCreateDriveFolder(accessToken, yearStr, rootFolderId);
+  const monthFolderId = await findOrCreateDriveFolder(accessToken, monthStr, yearFolderId);
+  const orderFolderId = await findOrCreateDriveFolder(accessToken, codeStr, monthFolderId);
+  const phaseFolderId = await findOrCreateDriveFolder(accessToken, phaseFolderName, orderFolderId);
+
+  return {
+    folderId: phaseFolderId,
+    folderPath: `${VIDEO_ROOT_FOLDER_NAME}/${yearStr}/${monthStr}/${codeStr}/${phaseFolderName}`,
+  };
+}
+
+async function fetchWorkOrderVideos(workOrderId: string, idToken: string): Promise<QueryResult> {
+  return runStructuredQuery(
+    {
+      from: [{ collectionId: 'workOrderVideos' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'workOrderId' },
+          op: 'EQUAL',
+          value: { stringValue: workOrderId },
+        },
+      },
+    },
+    idToken
+  );
+}
+
+// 6. Drive Resumable Upload Session Initiation
+app.post('/api/drive/upload-session', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const validatedOrigin = extractValidatedOrigin(req);
+  if (!validatedOrigin) {
+    res.status(403).json({ error: 'Nguồn gửi yêu cầu (Origin) không nằm trong danh sách tên miền hợp lệ.' });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const caller = await verifyApprovedDriveCaller(decoded, idToken);
+  if (!caller.approved) {
+    res.status(caller.errorStatus || 403).json({ error: caller.errorMessage || 'Không có quyền tải video.' });
+    return;
+  }
+
+  const { workOrderId, fileName, mimeType, size, phase: rawPhase } = req.body || {};
+  if (!workOrderId || typeof workOrderId !== 'string') {
+    res.status(400).json({ error: 'Thiếu mã công việc (workOrderId).' });
+    return;
+  }
+  const phase = parseVideoPhase(rawPhase);
+  if (!phase) {
+    res.status(400).json({ error: 'Thiếu hoặc sai nhóm video (phase phải là "before" hoặc "after").' });
+    return;
+  }
+  if (!mimeType || typeof mimeType !== 'string' || !mimeType.toLowerCase().startsWith('video/')) {
+    res.status(400).json({ error: 'Chỉ chấp nhận tệp định dạng video (video/*).' });
+    return;
+  }
+  const numericSize = Number(size);
+  if (!Number.isFinite(numericSize) || numericSize <= 0) {
+    res.status(400).json({ error: 'Kích thước video không hợp lệ.' });
+    return;
+  }
+  if (numericSize > MAX_VIDEO_SIZE_BYTES) {
+    res.status(400).json({ error: 'Dung lượng mỗi video không được vượt quá 300MB.' });
+    return;
+  }
+
+  // Verify caller can read this work order via Firestore REST under caller's own token
+  const workOrder = await fetchWorkOrder(workOrderId, idToken);
+  if (!workOrder) {
+    res.status(403).json({ error: 'Không tìm thấy công việc hoặc bạn không có quyền đọc công việc này.' });
+    return;
+  }
+
+  const isFinished = workOrder.status === 'Hoàn thành' || workOrder.status === 'Đã đóng';
+  if (isFinished && !caller.isCallerAdmin) {
+    res.status(403).json({ error: 'Công việc đã Hoàn thành, chỉ Quản trị viên mới được phép tải thêm video.' });
+    return;
+  }
+
+  // Enforce max 3 videos per phase per work order
+  const existingVideos = await fetchWorkOrderVideos(workOrderId, idToken);
+  if (existingVideos.error) {
+    res.status(existingVideos.statusCode || 500).json({
+      error: `Không thể kiểm tra danh sách video hiện có (${existingVideos.error}).`,
+    });
+    return;
+  }
+  const phaseVideos = existingVideos.docs.filter((v: any) => v.phase === phase);
+  if (phaseVideos.length >= MAX_VIDEOS_PER_PHASE) {
+    res.status(400).json({
+      error: `Nhóm video "${getPhaseDisplayLabel(phase)}" đã đạt tối đa ${MAX_VIDEOS_PER_PHASE} video cho công việc này.`,
+    });
+    return;
+  }
+
+  const tokenResult = await getAdminDriveAccessToken();
+  if (!tokenResult.accessToken) {
+    res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+    return;
+  }
+
+  try {
+    const { folderId, folderPath } = await ensureWorkOrderVideoFolder(tokenResult.accessToken, workOrder, phase);
+    const cleanName = String(fileName || `video_${Date.now()}.mp4`)
+      .replace(/[/\\?%*:|"<>]/g, '_')
+      .trim()
+      .slice(0, 180) || `video_${Date.now()}.mp4`;
+
+    const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,mimeType,webViewLink', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenResult.accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        Origin: validatedOrigin,
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(Math.round(numericSize)),
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        parents: [folderId],
+        mimeType,
+      }),
+    });
+
+    if (!initRes.ok) {
+      const errJson: any = await initRes.json().catch(() => ({}));
+      const msg = errJson?.error?.message || `HTTP ${initRes.status}`;
+      console.warn('[Drive Session] Resumable session init failed:', initRes.status, msg);
+      res.status(502).json({ error: `Không thể khởi tạo phiên tải lên Google Drive: ${msg}` });
+      return;
+    }
+
+    const sessionUri = initRes.headers.get('location');
+    if (!sessionUri) {
+      res.status(502).json({ error: 'Google Drive không trả về địa chỉ phiên tải lên (Location).' });
+      return;
+    }
+
+    console.log(`[Drive Video] Khởi tạo session cho ${workOrder.code || workOrderId} -> ${folderPath} (${Math.round(numericSize / 1024 / 1024)}MB) bởi ${caller.displayName}`);
+
+    res.json({
+      sessionUri,
+      folderId,
+      folderPath,
+      maxSizeBytes: MAX_VIDEO_SIZE_BYTES,
+    });
+  } catch (err: any) {
+    console.warn('[Drive Session] Folder/session error:', err?.message || String(err));
+    res.status(502).json({ error: err?.message || 'Lỗi tạo thư mục hoặc phiên tải Google Drive.' });
+  }
+});
+
+// 7. Finalize Video Upload -> Set Read-only Sharing & Write workOrderVideos Metadata
+app.post('/api/drive/finalize', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const caller = await verifyApprovedDriveCaller(decoded, idToken);
+  if (!caller.approved) {
+    res.status(caller.errorStatus || 403).json({ error: caller.errorMessage || 'Không có quyền hoàn tất tải video.' });
+    return;
+  }
+
+  const { workOrderId, fileId, phase: rawPhase } = req.body || {};
+  if (!workOrderId || typeof workOrderId !== 'string' || !fileId || typeof fileId !== 'string') {
+    res.status(400).json({ error: 'Thiếu workOrderId hoặc fileId.' });
+    return;
+  }
+  const phase = parseVideoPhase(rawPhase);
+  if (!phase) {
+    res.status(400).json({ error: 'Thiếu hoặc sai nhóm video (phase phải là "before" hoặc "after").' });
+    return;
+  }
+
+  const workOrder = await fetchWorkOrder(workOrderId, idToken);
+  if (!workOrder) {
+    res.status(403).json({ error: 'Không tìm thấy công việc hoặc bạn không có quyền truy cập công việc này.' });
+    return;
+  }
+
+  const isFinished = workOrder.status === 'Hoàn thành' || workOrder.status === 'Đã đóng';
+  if (isFinished && !caller.isCallerAdmin) {
+    res.status(403).json({ error: 'Công việc đã Hoàn thành, chỉ Quản trị viên mới được phép lưu thêm video.' });
+    return;
+  }
+
+  const existingVideos = await fetchWorkOrderVideos(workOrderId, idToken);
+  if (existingVideos.error) {
+    res.status(existingVideos.statusCode || 500).json({
+      error: `Không thể kiểm tra danh sách video hiện có (${existingVideos.error}).`,
+    });
+    return;
+  }
+
+  // Idempotent return if this fileId was already finalized for this workOrder
+  const alreadySaved = existingVideos.docs.find((v: any) => v.driveFileId === fileId);
+  if (alreadySaved) {
+    res.json({ video: alreadySaved, webViewLink: alreadySaved.webViewLink });
+    return;
+  }
+
+  const phaseVideos = existingVideos.docs.filter((v: any) => v.phase === phase);
+  if (phaseVideos.length >= MAX_VIDEOS_PER_PHASE) {
+    res.status(400).json({
+      error: `Nhóm video "${getPhaseDisplayLabel(phase)}" đã đạt tối đa ${MAX_VIDEOS_PER_PHASE} video cho công việc này.`,
+    });
+    return;
+  }
+
+  const tokenResult = await getAdminDriveAccessToken();
+  if (!tokenResult.accessToken) {
+    res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+    return;
+  }
+
+  const accessToken = tokenResult.accessToken;
+
+  try {
+    // 1. Resolve expected work order phase folder to verify file belongs in KT-CSVC-Video/<Year>/<Month>/<code>/<Truoc|Sau>
+    const { folderId } = await ensureWorkOrderVideoFolder(accessToken, workOrder, phase);
+
+    // 2. Verify Drive file metadata
+    const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,parents,webViewLink,trashed`;
+    const metaRes = await fetch(metaUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!metaRes.ok) {
+      const errJson: any = await metaRes.json().catch(() => ({}));
+      res.status(400).json({
+        error: `Không thể xác minh tệp video trên Google Drive (${errJson?.error?.message || metaRes.status}).`,
+      });
+      return;
+    }
+
+    const fileMeta: any = await metaRes.json();
+    if (!fileMeta?.id || fileMeta.trashed === true) {
+      res.status(400).json({ error: 'Tệp video không tồn tại hoặc đã bị xóa trên Google Drive.' });
+      return;
+    }
+    if (!fileMeta.mimeType || !String(fileMeta.mimeType).toLowerCase().startsWith('video/')) {
+      res.status(400).json({ error: 'Tệp đã tải lên không phải là định dạng video hợp lệ.' });
+      return;
+    }
+
+    const verifiedSize = Number(fileMeta.size || 0);
+    if (!Number.isFinite(verifiedSize) || verifiedSize <= 0 || verifiedSize > MAX_VIDEO_SIZE_BYTES) {
+      res.status(400).json({ error: 'Kích thước tệp video trên Drive không hợp lệ hoặc vượt quá 300MB.' });
+      return;
+    }
+
+    if (!Array.isArray(fileMeta.parents) || !fileMeta.parents.includes(folderId)) {
+      res.status(403).json({ error: 'Tệp video không nằm đúng trong thư mục lưu trữ của công việc này.' });
+      return;
+    }
+
+    // 3. Set permission: anyone with link -> reader (read-only)
+    const permRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        role: 'reader',
+        type: 'anyone',
+      }),
+    });
+
+    if (!permRes.ok) {
+      const permErr: any = await permRes.json().catch(() => ({}));
+      console.warn('[Drive Finalize] Permission share warning:', permRes.status, permErr?.error?.message);
+      res.status(502).json({
+        error: `Không thể bật quyền xem cho video trên Google Drive (${permErr?.error?.message || permRes.status}).`,
+      });
+      return;
+    }
+
+    // Fetch updated webViewLink if missing
+    let webViewLink: string = fileMeta.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
+    if (!fileMeta.webViewLink) {
+      const linkRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=webViewLink`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (linkRes.ok) {
+        const linkJson: any = await linkRes.json().catch(() => ({}));
+        if (linkJson?.webViewLink) webViewLink = linkJson.webViewLink;
+      }
+    }
+
+    const uploadedAt = new Date().toISOString();
+    const safeFileName = String(fileMeta.name || 'video.mp4');
+
+    // 4. Write metadata to Firestore collection workOrderVideos using caller's idToken
+    const firestorePayload = {
+      fields: {
+        workOrderId: { stringValue: workOrderId },
+        phase: { stringValue: phase },
+        driveFileId: { stringValue: fileId },
+        fileName: { stringValue: safeFileName },
+        size: { integerValue: String(Math.round(verifiedSize)) },
+        uploadedBy: { stringValue: decoded.uid },
+        uploadedByName: { stringValue: caller.displayName },
+        uploadedAt: { stringValue: uploadedAt },
+        webViewLink: { stringValue: webViewLink },
+      },
+    };
+
+    const writeRes = await fetch(`${FIRESTORE_BASE}/workOrderVideos`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(firestorePayload),
+    });
+
+    const writeText = await writeRes.text();
+    let writeJson: any = {};
+    try {
+      writeJson = JSON.parse(writeText);
+    } catch {
+      // ignore
+    }
+
+    if (!writeRes.ok) {
+      const fsErr = writeJson?.error?.message || writeText.slice(0, 180);
+      res.status(writeRes.status === 403 ? 403 : 500).json({
+        error: `Lưu thông tin video vào Firestore thất bại (${writeRes.status}): ${fsErr}`,
+      });
+      return;
+    }
+
+    const savedDoc = parseFirestoreDoc(writeJson);
+    console.log(`[Drive Video] Đã hoàn tất lưu video "${safeFileName}" (${Math.round(verifiedSize / 1024 / 1024)}MB) vào ${workOrder.code || workOrderId} bởi ${caller.displayName}`);
+
+    res.json({
+      video: savedDoc,
+      webViewLink,
+    });
+  } catch (err: any) {
+    console.warn('[Drive Finalize] Error:', err?.message || String(err));
+    res.status(500).json({ error: err?.message || 'Lỗi hoàn tất lưu video.' });
+  }
+});
+
+// -------------------------------------------------------------
 // VITE DEV SERVER / STATIC CLIENT SERVING
 // -------------------------------------------------------------
 

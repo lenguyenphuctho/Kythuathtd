@@ -80,6 +80,22 @@ export interface ChecklistResultItem {
   note?: string;
 }
 
+export interface TemplateChecklistResultEntry {
+  result?: 'pass' | 'fail';
+  severity?: SafetySeverityCode;
+  reason?: string;
+  value?: string;
+  note?: string;
+  updatedAt?: string;
+}
+
+export interface TemplateChecklistSummary {
+  passCount: number;
+  failCount: number;
+  hasKC: boolean;
+  submittedAt: string;
+}
+
 export interface WorkOrderNotificationRecord {
   id: string;
   sentAt: string;
@@ -122,8 +138,12 @@ export interface WorkOrder {
   laborCost?: number;
   externalCost?: number;
   costNote?: string;
-  planId?: string; // For preventive maintenance
-  checklistResults?: ChecklistResultItem[];
+  planId?: string; // For preventive maintenance or safety checklist
+  planType?: MaintenancePlanType;
+  checklistResults?: ChecklistResultItem[] | Record<string, TemplateChecklistResultEntry>;
+  checklistSnapshot?: PpmTemplateItem[];
+  checklistSummary?: TemplateChecklistSummary;
+  templateVersion?: number;
   selfCreated?: boolean;
   createdBy?: string;
   canceledReason?: string;
@@ -236,9 +256,104 @@ export interface AssignableStaff {
 }
 
 /**
- * Danh sách người có thể giao việc: Lấy từ người dùng active = true có vai trò technician hoặc admin
- * (admin cũng làm kỹ thuật).
- * Nếu có allowedUsers: kết hợp với users để phát hiện ai chưa đăng nhập lần nào (chưa có uid).
+ * Trả về vai trò hiệu lực của một user dựa trên allowedUsers (nguồn chuẩn) nếu có, ngược lại lấy từ users.
+ */
+export function getEffectiveUserRole(
+  user: UserProfile,
+  allowedUsers?: AllowedUser[]
+): UserRole {
+  const emailLower = user.email.toLowerCase().trim();
+  if (emailLower === ROOT_ADMIN_EMAIL.toLowerCase()) {
+    return 'admin';
+  }
+  if (allowedUsers && allowedUsers.length > 0) {
+    const allowed = allowedUsers.find((a) => a.email.toLowerCase().trim() === emailLower);
+    if (allowed) {
+      return allowed.role;
+    }
+  }
+  return user.role;
+}
+
+/**
+ * Lọc danh sách nhân sự kỹ thuật/admin còn hoạt động, ưu tiên nguồn chuẩn allowedUsers nếu có.
+ */
+export function getEffectiveTechnicians(
+  users: UserProfile[],
+  allowedUsers?: AllowedUser[]
+): UserProfile[] {
+  const rootEmailLower = ROOT_ADMIN_EMAIL.toLowerCase();
+
+  if (allowedUsers && allowedUsers.length > 0) {
+    const allowedMap = new Map<string, AllowedUser>();
+    allowedUsers.forEach((a) => {
+      allowedMap.set(a.email.toLowerCase().trim(), a);
+    });
+
+    return users
+      .filter((u) => {
+        const emailLower = u.email.toLowerCase().trim();
+        if (emailLower === rootEmailLower) return true;
+        const allowed = allowedMap.get(emailLower);
+        if (!allowed) return false;
+        return allowed.active !== false && (allowed.role === 'technician' || allowed.role === 'admin');
+      })
+      .map((u) => {
+        const emailLower = u.email.toLowerCase().trim();
+        const allowed = allowedMap.get(emailLower);
+        const effectiveRole: UserRole =
+          emailLower === rootEmailLower ? 'admin' : allowed?.role || u.role;
+        return {
+          ...u,
+          role: effectiveRole,
+          disabled: emailLower === rootEmailLower ? false : allowed ? allowed.active === false : u.disabled,
+        };
+      });
+  }
+
+  return users.filter(
+    (u) =>
+      !u.disabled &&
+      (u.role === 'technician' ||
+        u.role === 'admin' ||
+        u.email.toLowerCase().trim() === rootEmailLower)
+  );
+}
+
+/**
+ * Kiểm tra công việc có đang giao cho người hiện mang vai trò viewer hoặc requester không.
+ * Giữ nguyên dữ liệu cũ, dùng để hiển thị cảnh báo "Người này không còn vai trò kỹ thuật".
+ */
+export function hasNonTechnicalAssignee(
+  wo: WorkOrder,
+  users?: UserProfile[],
+  allowedUsers?: AllowedUser[]
+): boolean {
+  if (!wo || wo.assigneeType === 'team' || !users || users.length === 0) {
+    return false;
+  }
+
+  const assignedIds =
+    wo.assigneeType === 'multiple' && wo.assigneeIds && wo.assigneeIds.length > 0
+      ? wo.assigneeIds
+      : wo.assigneeId
+      ? [wo.assigneeId]
+      : [];
+
+  if (assignedIds.length === 0) return false;
+
+  return assignedIds.some((uid) => {
+    const matchedUser = users.find((u) => u.uid === uid);
+    if (!matchedUser) return false;
+    const effectiveRole = getEffectiveUserRole(matchedUser, allowedUsers);
+    return effectiveRole === 'viewer' || effectiveRole === 'requester';
+  });
+}
+
+/**
+ * Danh sách người có thể giao việc: Lấy vai trò từ allowedUsers (nguồn chuẩn), không từ users.
+ * Chỉ hiện người có active == true và vai trò là technician hoặc admin (admin cũng làm kỹ thuật).
+ * Không hiện viewer và requester.
  */
 export function getAssignableStaffList(
   users: UserProfile[],
@@ -246,18 +361,27 @@ export function getAssignableStaffList(
 ): AssignableStaff[] {
   const result: AssignableStaff[] = [];
   const processedEmails = new Set<string>();
+  const rootEmailLower = ROOT_ADMIN_EMAIL.toLowerCase();
 
   if (allowedUsers && allowedUsers.length > 0) {
-    const techOrAdminAllowed = allowedUsers.filter(
-      (a) => (a.role === 'technician' || a.role === 'admin') && a.active !== false
-    );
+    const allowedMap = new Map<string, AllowedUser>();
+    for (const a of allowedUsers) {
+      allowedMap.set(a.email.toLowerCase().trim(), a);
+    }
 
-    for (const allowed of techOrAdminAllowed) {
+    for (const allowed of allowedUsers) {
       const emailLower = allowed.email.toLowerCase().trim();
+      const effectiveRole: UserRole = emailLower === rootEmailLower ? 'admin' : allowed.role;
+      const isActive = emailLower === rootEmailLower ? true : allowed.active === true;
+
+      if (!isActive || (effectiveRole !== 'technician' && effectiveRole !== 'admin')) {
+        continue;
+      }
+
       processedEmails.add(emailLower);
-      const matchedUser = users.find(
-        (u) => u.email.toLowerCase().trim() === emailLower && !u.disabled
-      );
+      const matchedUser =
+        users.find((u) => u.email.toLowerCase().trim() === emailLower && !u.disabled) ||
+        users.find((u) => u.email.toLowerCase().trim() === emailLower);
 
       if (matchedUser) {
         result.push({
@@ -265,7 +389,7 @@ export function getAssignableStaffList(
           email: matchedUser.email,
           displayName: matchedUser.displayName || allowed.name || matchedUser.email,
           photoURL: matchedUser.photoURL,
-          role: matchedUser.role || allowed.role,
+          role: effectiveRole,
           hasLoggedIn: true,
         });
       } else {
@@ -274,26 +398,43 @@ export function getAssignableStaffList(
           email: allowed.email,
           displayName: allowed.name || allowed.email,
           photoURL: undefined,
-          role: allowed.role,
+          role: effectiveRole,
           hasLoggedIn: false,
         });
       }
     }
-  }
 
-  // Bổ sung những user trong users là technician hoặc admin mà chưa có trong allowedUsers (ví dụ root admin hoặc tài khoản tạo trực tiếp)
-  for (const user of users) {
-    const emailLower = user.email.toLowerCase().trim();
-    if (!processedEmails.has(emailLower) && (user.role === 'technician' || user.role === 'admin') && !user.disabled) {
-      processedEmails.add(emailLower);
-      result.push({
-        uid: user.uid,
-        email: user.email,
-        displayName: user.displayName || user.email,
-        photoURL: user.photoURL,
-        role: user.role,
-        hasLoggedIn: true,
-      });
+    // Đảm bảo ngoại lệ Admin gốc luôn có mặt kể cả khi chưa có bản ghi trong allowedUsers
+    if (!allowedMap.has(rootEmailLower)) {
+      const rootUser = users.find((u) => u.email.toLowerCase().trim() === rootEmailLower && !u.disabled);
+      if (rootUser) {
+        processedEmails.add(rootEmailLower);
+        result.push({
+          uid: rootUser.uid,
+          email: rootUser.email,
+          displayName: rootUser.displayName || rootUser.email,
+          photoURL: rootUser.photoURL,
+          role: 'admin',
+          hasLoggedIn: true,
+        });
+      }
+    }
+  } else {
+    // Fallback khi gọi từ tài khoản không phải admin (không đọc được toàn bộ allowedUsers)
+    for (const user of users) {
+      const emailLower = user.email.toLowerCase().trim();
+      const isRoot = emailLower === rootEmailLower;
+      if (!processedEmails.has(emailLower) && !user.disabled && (isRoot || user.role === 'technician' || user.role === 'admin')) {
+        processedEmails.add(emailLower);
+        result.push({
+          uid: user.uid,
+          email: user.email,
+          displayName: user.displayName || user.email,
+          photoURL: user.photoURL,
+          role: isRoot ? 'admin' : user.role,
+          hasLoggedIn: true,
+        });
+      }
     }
   }
 
@@ -350,11 +491,27 @@ export function isWorkOrderAssignedTo(wo: WorkOrder, uid?: string | null): boole
 export interface WorkOrderPhoto {
   id: string;
   workOrderId: string;
-  kind: 'before' | 'after';
+  kind: 'before' | 'after' | 'checklist';
+  itemNo?: string;
   dataUrl: string; // compressed base64 JPEG < 150KB
   takenBy: string;
   takenByName: string;
   takenAt: string;
+}
+
+export type WorkOrderVideoPhase = 'before' | 'after';
+
+export interface WorkOrderVideo {
+  id: string;
+  workOrderId: string;
+  phase?: WorkOrderVideoPhase;
+  driveFileId: string;
+  fileName: string;
+  size: number;
+  uploadedBy: string;
+  uploadedByName: string;
+  uploadedAt: string;
+  webViewLink: string;
 }
 
 export interface WorkOrderComment {
@@ -419,23 +576,98 @@ export interface WorkOrderMaterial {
   createdAt: string;
 }
 
-// === MODULE (A): BẢO DƯỠNG ĐỊNH KỲ ===
-export type FrequencyType = 'ngay' | 'tuan' | 'thang' | 'quy' | 'nam';
+// === MODULE (A): BẢO DƯỠNG & AN TOÀN ===
+export type MaintenancePlanType = 'maintenance' | 'safety';
+export type FrequencyType = 'ngay' | 'tuan' | 'thang' | 'quy' | 'nam' | 'biweekly_mon_2_4';
+export type PlanChecklistMode = 'template' | 'manual';
+
+export interface PpmTemplateItem {
+  no: string;
+  name: string;
+  criteria: string;
+  templateNote: string;
+  isKey: boolean;
+  sectionCode: string;
+  sectionTitle: string;
+}
+
+export interface PpmTemplate {
+  id: MaintenancePlanType;
+  type: MaintenancePlanType;
+  version: number;
+  fileName: string;
+  items: PpmTemplateItem[];
+  updatedBy: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface PpmTemplateVersion extends PpmTemplate {
+  versionId: string;
+  archivedAt?: string;
+}
+
+export type SafetySeverityCode = 'KC' | 'NT' | 'TD';
+
+export interface SafetySeverityDef {
+  code: SafetySeverityCode;
+  label: string;
+  description: string;
+  badgeClass: string;
+}
+
+export const SAFETY_SEVERITY_LEVELS: Record<SafetySeverityCode, SafetySeverityDef> = {
+  KC: {
+    code: 'KC',
+    label: 'Khẩn cấp',
+    description: 'Ngừng thiết bị, xử lý ngay',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+  },
+  NT: {
+    code: 'NT',
+    label: 'Nghiêm trọng',
+    description: 'Xử lý trong 24h',
+    badgeClass: 'bg-amber-100 text-amber-800 border-amber-300',
+  },
+  TD: {
+    code: 'TD',
+    label: 'Theo dõi',
+    description: 'Xử lý trước kỳ kiểm tra sau',
+    badgeClass: 'bg-sky-100 text-sky-800 border-sky-300',
+  },
+};
+
+export const SAFETY_FAIL_SEVERITY_RULE =
+  'Bất kỳ hạng mục nào bị đánh Không đạt phải được xếp mức độ';
 
 export interface MaintenancePlan {
   id: string;
+  planType?: MaintenancePlanType; // Mặc định 'maintenance' cho mọi kế hoạch cũ
   title: string;
   equipmentId?: string;
   electricalAssetId?: string;
   locationId: string;
   frequencyType: FrequencyType;
   frequencyValue: number;
-  nextDue: string; // YYYY-MM-DD
+  nextDue: string; // YYYY-MM-DD (Asia/Ho_Chi_Minh)
+  lastDone?: string; // YYYY-MM-DD
   assigneeId?: string;
   assigneeName?: string;
+  checklistMode?: PlanChecklistMode; // Kế hoạch cũ không có trường này được coi là 'manual'
   checklist: string[];
   active: boolean;
   createdAt: string;
+}
+
+export function getPlanType(plan?: { planType?: MaintenancePlanType } | null): MaintenancePlanType {
+  return plan?.planType === 'safety' ? 'safety' : 'maintenance';
+}
+
+export function getPlanChecklistMode(plan?: { checklistMode?: PlanChecklistMode; checklist?: string[] } | null): PlanChecklistMode {
+  if (plan?.checklistMode === 'template' || plan?.checklistMode === 'manual') {
+    return plan.checklistMode;
+  }
+  return 'manual';
 }
 
 export interface MaintenanceLog {

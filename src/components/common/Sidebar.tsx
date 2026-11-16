@@ -51,7 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'maintenance' as NavTab,
-      label: 'Bảo dưỡng định kỳ',
+      label: 'Bảo dưỡng & An toàn',
       icon: CalendarCheck,
       hide: isRequester || isViewer,
     },

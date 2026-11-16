@@ -32,6 +32,7 @@ import {
   Building,
   Wrench,
   Loader2,
+  Video,
 } from 'lucide-react';
 import {
   WorkOrder,
@@ -42,6 +43,7 @@ import {
   EquipmentItem,
   UserProfile,
   WorkOrderPhoto,
+  WorkOrderVideo,
   WorkOrderComment,
   WorkOrderHistory,
   CompanySettings,
@@ -50,6 +52,7 @@ import {
   getAssignableStaffList,
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
+  hasNonTechnicalAssignee,
   isWorkOrderAssignedTo,
   isWorkOrderCompleted,
   getDisplayStatus,
@@ -63,6 +66,7 @@ import { formatDate, formatDateTime, formatRelativeTime, formatCurrency } from '
 import { exportWorkOrderSlipPdf } from '../../utils/exportUtils';
 import { uploadWorkOrderToDrive } from '../../services/googleDriveService';
 import { PhotoSection } from './PhotoSection';
+import { VideoSection } from './VideoSection';
 import { WorkOrderMaterialsSection } from './WorkOrderMaterialsSection';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
@@ -79,8 +83,14 @@ import {
   orderBy,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType, reportDatabaseError } from '../../services/firebase';
-import { InventoryItem, WorkOrderMaterial, ChecklistResultItem, MaintenancePlan } from '../../types';
-import { calculateNextDueDate } from '../../utils/maintenanceUtils';
+import { InventoryItem, WorkOrderMaterial, ChecklistResultItem, MaintenancePlan, TemplateChecklistSummary, TemplateChecklistResultEntry } from '../../types';
+import { calculateNextDueDate, getTodayHoChiMinh, getWorkOrderDueYmd } from '../../utils/maintenanceUtils';
+import {
+  isTemplateChecklistOrder,
+  computeTemplateChecklistStats,
+  toPrintableChecklistItems,
+} from '../../utils/checklistUtils';
+import { TemplateChecklistSection } from './TemplateChecklistSection';
 import { ListChecks } from 'lucide-react';
 import { triggerPushNotification } from '../../services/pushNotificationService';
 
@@ -89,6 +99,7 @@ interface WorkOrderDetailModalProps {
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
   technicians: UserProfile[];
+  allUsers?: UserProfile[];
   allowedUsers?: AllowedUser[];
   inventoryItems?: InventoryItem[];
   readOnly?: boolean;
@@ -104,6 +115,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   locations,
   equipmentList,
   technicians,
+  allUsers,
   allowedUsers = [],
   inventoryItems = [],
   readOnly = false,
@@ -115,8 +127,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
 }) => {
   const { userProfile, isAdmin, isTechnician, isRequester, isViewer } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'info' | 'checklist' | 'photos' | 'materials' | 'costs' | 'comments' | 'history'>('info');
+  const [activeTab, setActiveTab] = useState<'info' | 'checklist' | 'photos' | 'videos' | 'materials' | 'costs' | 'comments' | 'history'>('info');
   const [photos, setPhotos] = useState<WorkOrderPhoto[]>([]);
+  const [videos, setVideos] = useState<WorkOrderVideo[]>([]);
   const [comments, setComments] = useState<WorkOrderComment[]>([]);
   const [history, setHistory] = useState<WorkOrderHistory[]>([]);
 
@@ -146,11 +159,13 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const [cancelSelfReason, setCancelSelfReason] = useState('');
   const [isCancelingSelf, setIsCancelingSelf] = useState(false);
 
-  // Checklist state for maintenance
+  // Checklist state: tách biệt mẫu checklist mới (snapshot + map) vs checklist nhập tay cũ (array)
+  const isTemplateChecklist = isTemplateChecklistOrder(workOrder);
   const isMaintenanceOrder = Boolean(
-    workOrder?.orderType === 'maintenance' ||
-    workOrder?.planId ||
-    (workOrder?.checklistResults && workOrder.checklistResults.length > 0)
+    !isTemplateChecklist &&
+      (workOrder?.orderType === 'maintenance' ||
+        workOrder?.planId ||
+        (Array.isArray(workOrder?.checklistResults) && workOrder.checklistResults.length > 0))
   );
   const [checklist, setChecklist] = useState<ChecklistResultItem[]>([]);
   const [isSavingChecklist, setIsSavingChecklist] = useState(false);
@@ -218,10 +233,15 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const [driveProgressPercent, setDriveProgressPercent] = useState(0);
   const [driveFolderNotice, setDriveFolderNotice] = useState<string | null>(null);
 
-  // Dynamic Assignable Staff (technicians and admins)
+  // Dynamic Assignable Staff (technicians and admins from allowedUsers)
+  const staffUsers = useMemo(
+    () => (allUsers && allUsers.length > 0 ? allUsers : technicians),
+    [allUsers, technicians]
+  );
+
   const assignableStaff: AssignableStaff[] = useMemo(() => {
-    return getAssignableStaffList(technicians, allowedUsers);
-  }, [technicians, allowedUsers]);
+    return getAssignableStaffList(staffUsers, allowedUsers);
+  }, [staffUsers, allowedUsers]);
 
   // Admin Assignee editing state (Requirement 1 & 3)
   const [editAssigneeChoice, setEditAssigneeChoice] = useState<'people' | 'team'>('people');
@@ -235,22 +255,27 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         setEditSelectedUserIds([]);
       } else {
         setEditAssigneeChoice('people');
-        if (workOrder.assigneeIds && workOrder.assigneeIds.length > 0) {
-          setEditSelectedUserIds(workOrder.assigneeIds);
-        } else if (workOrder.assigneeId) {
-          setEditSelectedUserIds([workOrder.assigneeId]);
-        } else {
-          setEditSelectedUserIds([]);
-        }
+        const validUidSet = new Set(assignableStaff.map((s) => s.uid).filter(Boolean) as string[]);
+        const rawIds =
+          workOrder.assigneeIds && workOrder.assigneeIds.length > 0
+            ? workOrder.assigneeIds
+            : workOrder.assigneeId
+            ? [workOrder.assigneeId]
+            : [];
+        setEditSelectedUserIds(rawIds.filter((id) => validUidSet.has(id)));
       }
     }
-  }, [workOrder]);
+  }, [workOrder, assignableStaff]);
 
   const editSelectedStaffNames = useMemo(() => {
     return editSelectedUserIds
-      .map((id) => assignableStaff.find((s) => s.uid === id)?.displayName)
+      .map(
+        (id) =>
+          assignableStaff.find((s) => s.uid === id)?.displayName ||
+          staffUsers.find((u) => u.uid === id)?.displayName
+      )
       .filter(Boolean) as string[];
-  }, [editSelectedUserIds, assignableStaff]);
+  }, [editSelectedUserIds, assignableStaff, staffUsers]);
 
   const handleEditSelectAll = () => {
     const allLoggedInUids = assignableStaff
@@ -285,6 +310,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
 
   useEffect(() => {
     if (!workOrder) return;
+    setActiveTab('info');
     setLaborCost(workOrder.laborCost || 0);
     setExternalCost(workOrder.externalCost || 0);
     setCostNote(workOrder.costNote || '');
@@ -292,10 +318,12 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     setEditDescription(workOrder.description || '');
     setEditDueDate(workOrder.dueDate ? workOrder.dueDate.split('T')[0] : '');
 
-    // Populate checklist from workOrder or default if empty
-    if (workOrder.checklistResults && workOrder.checklistResults.length > 0) {
+    // Populate legacy manual checklist from workOrder (chỉ dùng cho việc cũ không có checklistSnapshot)
+    if (isTemplateChecklistOrder(workOrder)) {
+      setChecklist([]);
+    } else if (Array.isArray(workOrder.checklistResults) && workOrder.checklistResults.length > 0) {
       setChecklist(workOrder.checklistResults);
-    } else if (isMaintenanceOrder) {
+    } else if (workOrder.orderType === 'maintenance' || workOrder.planId) {
       setChecklist([
         { text: 'Kiểm tra ngoại quan, vệ sinh sạch sẽ', done: false, note: '' },
         { text: 'Kiểm tra thông số kỹ thuật vận hành', done: false, note: '' },
@@ -368,11 +396,27 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       });
     }
 
+    // 5. Listen to videos (Drive metadata in workOrderVideos)
+    const videoQ = query(
+      collection(db, 'workOrderVideos'),
+      where('workOrderId', '==', workOrder.id)
+    );
+    const unsubVideos = onSnapshot(videoQ, (snap) => {
+      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkOrderVideo));
+      items.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+      setVideos(items);
+    }, (err) => {
+      if (auth.currentUser) {
+        handleFirestoreError(err, OperationType.GET, 'workOrderVideos');
+      }
+    });
+
     return () => {
       unsubPhotos();
       unsubComments();
       unsubHistory();
       unsubMaterials();
+      unsubVideos();
     };
   }, [workOrder?.id, isAdmin, isTechnician]);
 
@@ -422,7 +466,13 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   };
 
   // Status transition handler with photo completeness enforcement & checklist validation
-  const handleStatusChange = async (nextStatus: WorkOrderStatus) => {
+  const handleStatusChange = async (
+    nextStatus: WorkOrderStatus,
+    templateSubmission?: {
+      summary: TemplateChecklistSummary;
+      latestMap: Record<string, TemplateChecklistResultEntry>;
+    }
+  ) => {
     if (!userProfile || !workOrder) return;
 
     if (isFinishedOrder && !isAdmin) {
@@ -440,30 +490,42 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       return;
     }
 
-    // STRICT VALIDATION: Require >= 1 before photo and >= 1 after photo to mark as Hoàn thành or Chờ duyệt!
-    if (nextStatus === 'Hoàn thành' || nextStatus === 'Chờ duyệt') {
-      // If approving an order already in 'Chờ duyệt', photos & checklist were checked on submission,
-      // unless photos were somehow removed. Still check photos unless missing legacy data when Admin forces completion.
-      const requirePhotos = nextStatus === 'Chờ duyệt' || workOrder.status !== 'Chờ duyệt';
-      if (requirePhotos && (beforePhotos.length === 0 || afterPhotos.length === 0)) {
-        onError(
-          `Không thể chuyển trạng thái! Bắt buộc phải có ít nhất 1 ảnh trước (hiện có ${beforePhotos.length}) và 1 ảnh sau (hiện có ${afterPhotos.length}).`
-        );
-        setActiveTab('photos');
-        return;
-      }
+    const requireValidation = nextStatus === 'Chờ duyệt' || workOrder.status !== 'Chờ duyệt';
 
-      // Check checklist requirements for maintenance when submitting or completing directly
-      if (requirePhotos && isMaintenanceOrder && checklist.length > 0) {
-        const unfulfilled = checklist.find(
-          (item) => !item.done && (!item.note || !item.note.trim())
-        );
-        if (unfulfilled) {
+    if (isTemplateChecklist) {
+      // Công việc dạng checklist mẫu: kiểm tra đủ N/N mục & đủ thông tin bắt buộc khi Gửi duyệt / Hoàn thành trực tiếp
+      if ((nextStatus === 'Chờ duyệt' || nextStatus === 'Hoàn thành') && requireValidation) {
+        const stats = computeTemplateChecklistStats(workOrder, templateSubmission?.latestMap);
+        if (!stats.allValid) {
           onError(
-            `Để hoàn thành bảo dưỡng, bắt buộc phải tích hoàn tất tất cả mục checklist hoặc nhập lý do vào ô ghi chú của mục "${unfulfilled.text}"!`
+            `Chưa thể ${nextStatus === 'Chờ duyệt' ? 'gửi duyệt' : 'hoàn thành'}! Cần đánh giá đủ ${stats.total}/${stats.total} mục checklist và điền đủ thông tin cho mọi mục "Không đạt".`
           );
-          setActiveTab('checklist');
+          setActiveTab('info');
           return;
+        }
+      }
+    } else {
+      // Công việc cũ / sửa chữa: giữ nguyên quy trình kiểm tra ảnh trước/sau và checklist cũ
+      if (nextStatus === 'Hoàn thành' || nextStatus === 'Chờ duyệt') {
+        if (requireValidation && (beforePhotos.length === 0 || afterPhotos.length === 0)) {
+          onError(
+            `Không thể chuyển trạng thái! Bắt buộc phải có ít nhất 1 ảnh trước (hiện có ${beforePhotos.length}) và 1 ảnh sau (hiện có ${afterPhotos.length}).`
+          );
+          setActiveTab('photos');
+          return;
+        }
+
+        if (requireValidation && isMaintenanceOrder && checklist.length > 0) {
+          const unfulfilled = checklist.find(
+            (item) => !item.done && (!item.note || !item.note.trim())
+          );
+          if (unfulfilled) {
+            onError(
+              `Để hoàn thành bảo dưỡng, bắt buộc phải tích hoàn tất tất cả mục checklist hoặc nhập lý do vào ô ghi chú của mục "${unfulfilled.text}"!`
+            );
+            setActiveTab('checklist');
+            return;
+          }
         }
       }
     }
@@ -477,11 +539,22 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         updatedAt: now,
       };
 
+      const templateStats = isTemplateChecklist
+        ? computeTemplateChecklistStats(workOrder, templateSubmission?.latestMap)
+        : null;
+
       if (nextStatus === 'Chờ duyệt') {
         updates.submittedAt = now;
         updates.submittedBy = userProfile.uid;
         updates.submittedByName = userProfile.displayName;
-        if ((isAdmin || isTechnician) && isMaintenanceOrder && checklist.length > 0) {
+        if (isTemplateChecklist && templateStats) {
+          updates.checklistSummary = templateSubmission?.summary || {
+            passCount: templateStats.passCount,
+            failCount: templateStats.failCount,
+            hasKC: templateStats.hasKC,
+            submittedAt: now,
+          };
+        } else if ((isAdmin || isTechnician) && isMaintenanceOrder && checklist.length > 0) {
           updates.checklistResults = checklist;
         }
       } else if (nextStatus === 'Hoàn thành') {
@@ -489,7 +562,14 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         updates.approvedByName = userProfile.displayName;
         updates.approvedAt = now;
         updates.completedAt = now;
-        if ((isAdmin || isTechnician) && isMaintenanceOrder && checklist.length > 0) {
+        if (isTemplateChecklist && templateStats && !workOrder.checklistSummary) {
+          updates.checklistSummary = {
+            passCount: templateStats.passCount,
+            failCount: templateStats.failCount,
+            hasKC: templateStats.hasKC,
+            submittedAt: workOrder.submittedAt || now,
+          };
+        } else if ((isAdmin || isTechnician) && isMaintenanceOrder && checklist.length > 0) {
           updates.checklistResults = checklist;
         }
       }
@@ -546,7 +626,14 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       // If completing a maintenance plan order (Admin/Tech allowed by Rules): write maintenanceLogs and calculate nextDue
       if (nextStatus === 'Hoàn thành' && workOrder.planId && (isAdmin || isTechnician)) {
         try {
-          const allDone = checklist.length > 0 ? checklist.every((c) => c.done) : true;
+          const logChecklist = isTemplateChecklist
+            ? toPrintableChecklistItems(workOrder, templateSubmission?.latestMap)
+            : checklist;
+          const allDone = isTemplateChecklist
+            ? (templateStats?.failCount || 0) === 0 && !templateStats?.hasKC
+            : checklist.length > 0
+            ? checklist.every((c) => c.done)
+            : true;
           await addDoc(collection(db, 'maintenanceLogs'), {
             planId: workOrder.planId,
             planTitle: workOrder.title,
@@ -557,24 +644,41 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
             doneAt: now,
             doneBy: userProfile.uid,
             doneByName: userProfile.displayName,
-            checklistResult: checklist,
+            checklistResult: logChecklist,
             result: allDone ? 'dat' : 'can_theo_doi',
             createdAt: now,
           });
 
           // Fetch plan to calculate nextDue
+          const todayHcm = getTodayHoChiMinh();
           const planSnap = await getDoc(doc(db, 'maintenancePlans', workOrder.planId));
           if (planSnap.exists()) {
             const planData = planSnap.data() as MaintenancePlan;
-            const newNextDue = calculateNextDueDate(
-              now.split('T')[0],
-              planData.frequencyType,
-              planData.frequencyValue
-            );
-            await updateDoc(doc(db, 'maintenancePlans', workOrder.planId), {
-              nextDue: newNextDue,
-              lastDone: now.split('T')[0],
-            });
+            if (planData.frequencyType === 'biweekly_mon_2_4') {
+              const baseDue = getWorkOrderDueYmd(workOrder.dueDate) || todayHcm;
+              const newNextDue = calculateNextDueDate(
+                baseDue,
+                planData.frequencyType,
+                planData.frequencyValue
+              );
+              const updatePayload: Record<string, any> = {
+                lastDone: todayHcm,
+              };
+              if (!planData.nextDue || planData.nextDue <= baseDue || newNextDue > planData.nextDue) {
+                updatePayload.nextDue = newNextDue;
+              }
+              await updateDoc(doc(db, 'maintenancePlans', workOrder.planId), updatePayload);
+            } else {
+              const newNextDue = calculateNextDueDate(
+                todayHcm,
+                planData.frequencyType,
+                planData.frequencyValue
+              );
+              await updateDoc(doc(db, 'maintenancePlans', workOrder.planId), {
+                nextDue: newNextDue,
+                lastDone: todayHcm,
+              });
+            }
           }
         } catch (mErr) {
           console.error('Failed to log maintenance plan log or update nextDue', mErr);
@@ -790,15 +894,25 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           acknowledgedByName: null,
         };
       } else {
-        const count = editSelectedUserIds.length;
-        const names = editSelectedStaffNames;
-        const firstUid = editSelectedUserIds[0] || '';
-        targetRecipient = technicians.find((t) => t.uid === firstUid) || null;
+        const validSelectedIds = editSelectedUserIds.filter((id) =>
+          assignableStaff.some((s) => s.uid === id)
+        );
+        if (validSelectedIds.length === 0) {
+          onError('Vui lòng chọn ít nhất một người phụ trách hợp lệ hoặc chọn Cả phòng');
+          setIsSavingAssignee(false);
+          return;
+        }
+        const count = validSelectedIds.length;
+        const names = validSelectedIds
+          .map((id) => assignableStaff.find((s) => s.uid === id)?.displayName)
+          .filter(Boolean) as string[];
+        const firstUid = validSelectedIds[0] || '';
+        targetRecipient = staffUsers.find((t) => t.uid === firstUid) || null;
 
         if (count === 1) {
           updates = {
             assigneeType: 'single',
-            assigneeIds: editSelectedUserIds,
+            assigneeIds: validSelectedIds,
             assigneeId: firstUid,
             assigneeName: names[0] || '',
             assignedAt: now,
@@ -810,7 +924,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         } else {
           updates = {
             assigneeType: 'multiple',
-            assigneeIds: editSelectedUserIds,
+            assigneeIds: validSelectedIds,
             assigneeId: firstUid,
             assigneeName: names.join(', '),
             assignedAt: now,
@@ -1077,7 +1191,8 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         locationName: location?.name,
         equipmentName: equipment ? `${equipment.code} - ${equipment.name}` : undefined,
         materials,
-        checklist,
+        videos,
+        checklist: isTemplateChecklist ? toPrintableChecklistItems(workOrder) : checklist,
         technicianName: workOrder.assigneeName,
       });
       onSuccessToast(`Đã xuất phiếu công việc: ${workOrder.code}.pdf`);
@@ -1103,7 +1218,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         locationName: location?.name,
         equipmentName: equipment ? `${equipment.code} - ${equipment.name}` : undefined,
         materials,
-        checklist,
+        checklist: isTemplateChecklist ? toPrintableChecklistItems(workOrder) : checklist,
         technicianName: workOrder.assigneeName,
         onProgress: (msg, percent) => {
           setDriveProgressMessage(msg);
@@ -1377,21 +1492,42 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           )}
 
           {/* Tabs Navigation */}
-          <div className="flex border-b border-slate-200 px-5 text-sm font-medium bg-white">
+          <div className="flex border-b border-slate-200 px-4 sm:px-5 text-sm font-medium bg-white overflow-x-auto whitespace-nowrap shrink-0">
             <button
               onClick={() => setActiveTab('info')}
-              className={`py-3 px-3 border-b-2 transition-colors ${
+              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                 activeTab === 'info'
                   ? 'border-blue-600 text-blue-600 font-bold'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
-              Thông tin chung
+              {isTemplateChecklist ? (
+                <>
+                  <ListChecks className="w-4 h-4 text-blue-600" />
+                  <span>Checklist &amp; Thông tin</span>
+                  {(() => {
+                    const tplStats = computeTemplateChecklistStats(workOrder);
+                    return (
+                      <span
+                        className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                          tplStats.allValid
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-blue-100 text-blue-800'
+                        }`}
+                      >
+                        {tplStats.evaluatedCount}/{tplStats.total}
+                      </span>
+                    );
+                  })()}
+                </>
+              ) : (
+                <span>Thông tin chung</span>
+              )}
             </button>
             {isMaintenanceOrder && (
               <button
                 onClick={() => setActiveTab('checklist')}
-                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                   activeTab === 'checklist'
                     ? 'border-blue-600 text-blue-600 font-bold'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1412,7 +1548,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
             )}
             <button
               onClick={() => setActiveTab('photos')}
-              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                 activeTab === 'photos'
                   ? 'border-blue-600 text-blue-600 font-bold'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1426,13 +1562,33 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                     : 'bg-amber-100 text-amber-800'
                 }`}
               >
-                {photos.length}
+                {beforePhotos.length + afterPhotos.length}
+              </span>
+            </button>
+            <button
+              onClick={() => setActiveTab('videos')}
+              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
+                activeTab === 'videos'
+                  ? 'border-blue-600 text-blue-600 font-bold'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5" />
+              <span>Video</span>
+              <span
+                className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                  videos.length > 0
+                    ? 'bg-blue-100 text-blue-800'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {videos.length}/6
               </span>
             </button>
             {(isAdmin || isTechnician) && (
               <button
                 onClick={() => setActiveTab('materials')}
-                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                   activeTab === 'materials'
                     ? 'border-blue-600 text-blue-600 font-bold'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1444,7 +1600,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
             {(isAdmin || isTechnician) && (
               <button
                 onClick={() => setActiveTab('costs')}
-                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                   activeTab === 'costs'
                     ? 'border-blue-600 text-blue-600 font-bold'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1461,7 +1617,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
             )}
             <button
               onClick={() => setActiveTab('comments')}
-              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                 activeTab === 'comments'
                   ? 'border-blue-600 text-blue-600 font-bold'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1476,7 +1632,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
             </button>
             <button
               onClick={() => setActiveTab('history')}
-              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 ${
+              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
                 activeTab === 'history'
                   ? 'border-blue-600 text-blue-600 font-bold'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1487,9 +1643,47 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           </div>
 
           {/* Tab Content Body */}
-          <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-6">
+          <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-6">
             {activeTab === 'info' && (
               <div className="space-y-6">
+                {/* Mục Checklist (hiện nổi bật, nằm trước các phần khác với công việc sinh từ mẫu Bảo dưỡng / An toàn) */}
+                {isTemplateChecklist && (
+                  <div className="space-y-2">
+                    {!readOnly &&
+                      workOrder.status !== 'Chờ duyệt' &&
+                      !isFinishedOrder &&
+                      isTechnician &&
+                      !isWorkOrderAssignedTo(workOrder, userProfile?.uid) && (
+                        <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-semibold">
+                            Công việc chưa được giao cho bạn. Nhấn &quot;Nhận xử lý công việc này&quot; để điền và lưu checklist.
+                          </span>
+                        </div>
+                      )}
+                    <TemplateChecklistSection
+                      workOrder={workOrder}
+                      locationName={location?.name || 'Vị trí chung'}
+                      equipmentName={equipment ? `[${equipment.code}] ${equipment.name}` : undefined}
+                      assigneeDisplay={getWorkOrderAssigneeDisplay(workOrder, staffUsers)}
+                      photos={photos}
+                      canEdit={Boolean(
+                        !readOnly &&
+                          workOrder.status !== 'Chờ duyệt' &&
+                          (isAdmin ||
+                            (!isFinishedOrder &&
+                              isTechnician &&
+                              isWorkOrderAssignedTo(workOrder, userProfile?.uid)))
+                      )}
+                      isSubmittingApproval={isUpdatingStatus}
+                      onSubmitForApproval={(summary, latestMap) =>
+                        handleStatusChange('Chờ duyệt', { summary, latestMap })
+                      }
+                      onError={onError}
+                      onSuccessToast={onSuccessToast}
+                    />
+                  </div>
+                )}
+
                 {/* Google Drive Status Banner (Admin Only for Completed/Closed Orders) */}
                 {isAdmin && isFinishedOrder && (
                   <div className="p-4 bg-gradient-to-r from-blue-50/80 to-indigo-50/80 border border-blue-200 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
@@ -1931,8 +2125,14 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                         )}
                       </div>
                       <span className="font-bold text-slate-900 text-xs">
-                        {getWorkOrderAssigneeDisplay(workOrder, technicians)}
+                        {getWorkOrderAssigneeDisplay(workOrder, staffUsers)}
                       </span>
+                      {hasNonTechnicalAssignee(workOrder, staffUsers, allowedUsers) && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          <span>Người này không còn vai trò kỹ thuật</span>
+                        </span>
+                      )}
                       {workOrder.acknowledged && (
                         <span className="text-[10px] text-emerald-700 font-medium bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
                           {workOrder.acknowledgedByName
@@ -2475,6 +2675,28 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 canUpload={!isReadOnlyEditor && (isAdmin || isTechnician || workOrder.requesterId === userProfile?.uid)}
                 onPhotoAdded={() => onSuccessToast('Đã lưu ảnh hiện trường')}
                 onPhotoDeleted={() => onSuccessToast('Đã xóa ảnh')}
+                onError={onError}
+              />
+            )}
+
+            {activeTab === 'videos' && (
+              <VideoSection
+                workOrderId={workOrder.id}
+                workOrderCode={workOrder.code}
+                videos={videos}
+                canUpload={!readOnly && !isViewer && (isAdmin || (!isFinishedOrder && (isTechnician || isRequester)))}
+                isFinishedOrder={isFinishedOrder}
+                onVideoAdded={(phase) =>
+                  onSuccessToast(
+                    `Đã tải và lưu video ${phase === 'before' ? 'Trước khi làm' : 'Sau khi làm'} thành công`
+                  )
+                }
+                onVideoDeleted={() => onSuccessToast('Đã xóa video khỏi công việc')}
+                onVideoCategorized={(phase) =>
+                  onSuccessToast(
+                    `Đã chuyển video sang nhóm "${phase === 'before' ? 'Trước khi làm' : 'Sau khi làm'}"`
+                  )
+                }
                 onError={onError}
               />
             )}
