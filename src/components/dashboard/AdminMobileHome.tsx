@@ -32,6 +32,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
+import { addDaysYmd, getTodayHoChiMinh, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 import { PWAInstallBanner } from '../common/PWAInstallBanner';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
@@ -69,13 +70,9 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
   onErrorToast,
 }) => {
   const { userProfile } = useAuth();
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getTodayHoChiMinh();
 
-  const next7DaysStr = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 7);
-    return d.toISOString().split('T')[0];
-  }, []);
+  const next7DaysStr = useMemo(() => addDaysYmd(todayStr, 7), [todayStr]);
 
   // 1. Thống kê 6 số liệu theo yêu cầu
   // a. Việc chưa giao
@@ -97,12 +94,9 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
     return workOrders.filter((w) => w.status === 'Chờ duyệt');
   }, [workOrders]);
 
-  // d. Quá hạn
+  // d. Quá hạn (loại trừ Chờ duyệt & Hoàn thành/Đã đóng)
   const overdueOrders = useMemo(() => {
-    return workOrders.filter((w) => {
-      if (!w.dueDate || isWorkOrderCompleted(w)) return false;
-      return w.dueDate.split('T')[0] < todayStr;
-    });
+    return workOrders.filter((w) => isWorkOrderOverdue(w, todayStr));
   }, [workOrders, todayStr]);
 
   // e. Vật tư sắp hết (lowStockCount)
@@ -534,7 +528,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
             {urgentItems.slice(0, 10).map((wo) => {
               const isPendingApproval = wo.status === 'Chờ duyệt';
               const isNewReq = wo.source === 'request' && (wo.status === 'Mới' || !wo.assigneeId);
-              const isOverdue = wo.dueDate && wo.dueDate.split('T')[0] < todayStr && !isWorkOrderCompleted(wo);
+              const isOverdue = isWorkOrderOverdue(wo, todayStr);
 
               return (
                 <div

@@ -7,11 +7,17 @@ import {
   UserProfile,
   getPlanType,
   getPlanChecklistMode,
+  getPlanCompletionDays,
   isWorkOrderCompleted,
 } from '../types';
 import { collection, addDoc, updateDoc, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { triggerPushNotification } from '../services/pushNotificationService';
+import {
+  generateNextWorkOrderCode,
+  WorkOrderCodeGenerationError,
+  WORK_ORDER_CODE_ERROR_MESSAGE,
+} from '../services/workOrderCodeService';
 
 interface YmdParts {
   year: number;
@@ -64,6 +70,16 @@ export function addDaysYmd(ymd: string, days: number): string {
   const p = parseYmd(ymd) || parseYmd(getTodayHoChiMinh())!;
   const dt = new Date(Date.UTC(p.year, p.month - 1, p.day + days));
   return formatYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+/**
+ * Tính hạn hoàn thành công việc từ ngày kế hoạch và số ngày hoàn thành (1..13, mặc định 3).
+ * Công thức: hạn hoàn thành = ngày kế hoạch + (completionDays - 1) ngày (tính theo lịch Asia/Ho_Chi_Minh).
+ */
+export function calculateWorkOrderDueYmd(planDueYmd: string, completionDays?: number | null): string {
+  const baseYmd = parseYmd(planDueYmd) ? planDueYmd.trim().slice(0, 10) : getTodayHoChiMinh();
+  const days = getPlanCompletionDays({ completionDays });
+  return addDaysYmd(baseYmd, days - 1);
 }
 
 /**
@@ -127,6 +143,21 @@ export function getWorkOrderDueYmd(dueDate?: string): string {
   return y && m && d ? `${y}-${m}-${d}` : '';
 }
 
+/**
+ * Kiểm tra công việc có quá hạn hay không dựa trên dueDate (ngày lịch Asia/Ho_Chi_Minh).
+ * Công việc đang 'Chờ duyệt' hoặc đã 'Hoàn thành' / 'Đã đóng' KHÔNG bị tính là quá hạn.
+ */
+export function isWorkOrderOverdue(
+  wo?: Pick<WorkOrder, 'dueDate' | 'status'> | null,
+  todayYmd: string = getTodayHoChiMinh()
+): boolean {
+  if (!wo || !wo.dueDate) return false;
+  if (isWorkOrderCompleted(wo) || wo.status === 'Chờ duyệt') return false;
+  const dueYmd = getWorkOrderDueYmd(wo.dueDate);
+  if (!dueYmd) return false;
+  return dueYmd < todayYmd;
+}
+
 export function calculateNextDueDate(
   fromIsoDateString: string,
   type: FrequencyType,
@@ -161,13 +192,15 @@ export function calculateNextDueDate(
   return formatYmd(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
 }
 
-export function getMaintenanceDueStatus(nextDueStr: string): {
+export function getMaintenanceDueStatus(
+  nextDueStr: string,
+  todayYmd: string = getTodayHoChiMinh()
+): {
   status: 'overdue' | 'due_soon' | 'upcoming';
   label: string;
   badgeClass: string;
 } {
-  const todayStr = getTodayHoChiMinh();
-  const todayParts = parseYmd(todayStr)!;
+  const todayParts = parseYmd(todayYmd)!;
   const dueParts = parseYmd(nextDueStr) || todayParts;
 
   const todayMs = Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day);
@@ -193,6 +226,64 @@ export function getMaintenanceDueStatus(nextDueStr: string): {
       badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
     };
   }
+}
+
+/**
+ * Đánh giá trạng thái thực hiện của một kế hoạch dựa theo công việc sinh ra (dueDate, Chờ duyệt)
+ * hoặc hạn hoàn thành kỳ kế tiếp nếu chưa có công việc mở.
+ */
+export function getPlanExecutionStatus(
+  plan: MaintenancePlan,
+  workOrders: WorkOrder[],
+  todayYmd: string = getTodayHoChiMinh()
+): {
+  status: 'overdue' | 'due_soon' | 'upcoming' | 'pending_approval';
+  label: string;
+  badgeClass: string;
+} {
+  const openOrders = workOrders.filter(
+    (wo) => wo.planId === plan.id && !isWorkOrderCompleted(wo)
+  );
+
+  if (openOrders.length > 0) {
+    // Công việc quá hạn (loại trừ 'Chờ duyệt' và việc đã hoàn thành)
+    const overdueOrders = openOrders
+      .filter((wo) => isWorkOrderOverdue(wo, todayYmd))
+      .sort((a, b) =>
+        getWorkOrderDueYmd(a.dueDate).localeCompare(getWorkOrderDueYmd(b.dueDate))
+      );
+
+    if (overdueOrders.length > 0) {
+      return getMaintenanceDueStatus(
+        getWorkOrderDueYmd(overdueOrders[0].dueDate),
+        todayYmd
+      );
+    }
+
+    // Nếu mọi việc mở của kế hoạch đều đang 'Chờ duyệt' -> không tính quá hạn
+    const activeNonPending = openOrders
+      .filter((wo) => wo.status !== 'Chờ duyệt')
+      .sort((a, b) =>
+        getWorkOrderDueYmd(a.dueDate).localeCompare(getWorkOrderDueYmd(b.dueDate))
+      );
+
+    if (activeNonPending.length === 0) {
+      return {
+        status: 'pending_approval',
+        label: 'Chờ duyệt',
+        badgeClass: 'bg-orange-100 text-orange-800 border-orange-300 font-bold',
+      };
+    }
+
+    const activeDueYmd = getWorkOrderDueYmd(activeNonPending[0].dueDate);
+    if (activeDueYmd) {
+      return getMaintenanceDueStatus(activeDueYmd, todayYmd);
+    }
+  }
+
+  // Chưa có công việc mở (đợi đến hạn hoặc chưa sinh việc): tính theo hạn hoàn thành kỳ kế tiếp
+  const planCompletionDueYmd = calculateWorkOrderDueYmd(plan.nextDue, plan.completionDays);
+  return getMaintenanceDueStatus(planCompletionDueYmd, todayYmd);
 }
 
 export function getFrequencyLabel(type: FrequencyType, value: number): string {
@@ -230,7 +321,8 @@ export async function checkAndGenerateMaintenanceWorkOrders(
   plans: MaintenancePlan[],
   workOrders: WorkOrder[],
   currentUser: UserProfile,
-  ppmTemplates: Partial<Record<MaintenancePlanType, PpmTemplate>> = {}
+  ppmTemplates: Partial<Record<MaintenancePlanType, PpmTemplate>> = {},
+  options?: { onCodeError?: (msg: string) => void }
 ): Promise<number> {
   if (activeScanPromise) {
     return activeScanPromise;
@@ -239,7 +331,6 @@ export async function checkAndGenerateMaintenanceWorkOrders(
   activeScanPromise = (async () => {
     const todayHcm = getTodayHoChiMinh();
     const thresholdStr = addDaysYmd(todayHcm, 3);
-    const currentYear = Number(todayHcm.slice(0, 4)) || new Date().getFullYear();
 
     // Cache tạm mẫu chung trong 1 lượt quét để tránh gọi Firestore lặp lại
     const resolvedTemplates: Partial<Record<MaintenancePlanType, PpmTemplate | null>> = {
@@ -278,6 +369,8 @@ export async function checkAndGenerateMaintenanceWorkOrders(
       if (targetDue > thresholdStr) continue;
 
       const effectivePlanType = getPlanType(plan);
+      const completionDays = getPlanCompletionDays(plan);
+      const workOrderDueYmd = calculateWorkOrderDueYmd(targetDue, completionDays);
       const dedupeKey = `${plan.id}::${targetDue}`;
 
       // 1. Kiểm tra cache tạm tránh click đúp trong lúc snapshot chưa kịp về
@@ -290,7 +383,7 @@ export async function checkAndGenerateMaintenanceWorkOrders(
         orders.some((wo) => {
           if (wo.planId !== plan.id) return false;
           const woDueYmd = getWorkOrderDueYmd(wo.dueDate);
-          if (woDueYmd === targetDue) return true;
+          if (woDueYmd === workOrderDueYmd || woDueYmd === targetDue) return true;
           // Với kế hoạch bảo dưỡng chu kỳ thường (không phải 2 lần/tháng), giữ hành vi cũ: đang có việc mở thì không tạo thêm
           if (plan.frequencyType !== 'biweekly_mon_2_4' && !isWorkOrderCompleted(wo)) {
             return true;
@@ -326,10 +419,8 @@ export async function checkAndGenerateMaintenanceWorkOrders(
         continue;
       }
 
-      // 4. Tạo công việc mới với tiền tố [Bảo dưỡng] hoặc [An toàn], lưu planId và planType
-      const rand = Math.floor(1000 + Math.random() * 9000);
+      // 4. Chuẩn bị dữ liệu công việc mới với tiền tố [Bảo dưỡng] hoặc [An toàn], lưu planId và planType
       const codePrefix = effectivePlanType === 'safety' ? 'AT' : 'BD';
-      const code = `${codePrefix}-${currentYear}-${rand}`;
       const now = new Date().toISOString();
 
       const titlePrefix = effectivePlanType === 'safety' ? '[An toàn]' : '[Bảo dưỡng]';
@@ -367,41 +458,44 @@ export async function checkAndGenerateMaintenanceWorkOrders(
       const typeDescLabel =
         effectivePlanType === 'safety' ? 'kiểm tra an toàn' : 'bảo dưỡng định kỳ';
 
-      const newOrder: Record<string, any> = {
-        code,
-        source: 'internal',
-        orderType: 'maintenance',
-        planType: effectivePlanType,
-        title: generatedTitle,
-        description: `Công việc ${typeDescLabel} tự động theo kế hoạch: ${plan.title}. Chu kỳ: ${getFrequencyLabel(plan.frequencyType, plan.frequencyValue)}.`,
-        priority: 'trung_binh',
-        status: 'Mới',
-        locationId: plan.locationId,
-        requesterId: currentUser.uid,
-        requesterName:
-          effectivePlanType === 'safety'
-            ? 'Hệ thống (Checklist an toàn)'
-            : 'Hệ thống (Bảo dưỡng định kỳ)',
-        requesterEmail: currentUser.email,
-        // 10:00Z = 17:00 Asia/Ho_Chi_Minh, đảm bảo đúng ngày ở mọi múi giờ
-        dueDate: `${targetDue}T10:00:00.000Z`,
-        createdAt: now,
-        planId: plan.id,
-        checklistResults: useTemplateSnapshot ? {} : checklistItems,
-      };
-
-      if (useTemplateSnapshot && checklistSnapshot && sharedTemplate) {
-        newOrder.checklistSnapshot = checklistSnapshot;
-        newOrder.templateVersion = Number(sharedTemplate.version) || 1;
-      }
-
-      if (plan.equipmentId) newOrder.equipmentId = plan.equipmentId;
-      if (plan.electricalAssetId) newOrder.electricalAssetId = plan.electricalAssetId;
-      if (plan.assigneeId) newOrder.assigneeId = plan.assigneeId;
-      if (plan.assigneeName) newOrder.assigneeName = plan.assigneeName;
-
       try {
         recentlyGeneratedKeys.set(dedupeKey, Date.now());
+        // Sinh mã BD/AT theo NGÀY KẾ HOẠCH của kỳ (targetDue), không theo ngày tạo phiếu
+        const code = await generateNextWorkOrderCode(codePrefix, targetDue);
+
+        const newOrder: Record<string, any> = {
+          code,
+          source: 'internal',
+          orderType: 'maintenance',
+          planType: effectivePlanType,
+          title: generatedTitle,
+          description: `Công việc ${typeDescLabel} tự động theo kế hoạch: ${plan.title}. Chu kỳ: ${getFrequencyLabel(plan.frequencyType, plan.frequencyValue)}.`,
+          priority: 'trung_binh',
+          status: 'Mới',
+          locationId: plan.locationId,
+          requesterId: currentUser.uid,
+          requesterName:
+            effectivePlanType === 'safety'
+              ? 'Hệ thống (Checklist an toàn)'
+              : 'Hệ thống (Bảo dưỡng định kỳ)',
+          requesterEmail: currentUser.email,
+          // 10:00Z = 17:00 Asia/Ho_Chi_Minh, đảm bảo đúng ngày ở mọi múi giờ
+          dueDate: `${workOrderDueYmd}T10:00:00.000Z`,
+          createdAt: now,
+          planId: plan.id,
+          checklistResults: useTemplateSnapshot ? {} : checklistItems,
+        };
+
+        if (useTemplateSnapshot && checklistSnapshot && sharedTemplate) {
+          newOrder.checklistSnapshot = checklistSnapshot;
+          newOrder.templateVersion = Number(sharedTemplate.version) || 1;
+        }
+
+        if (plan.equipmentId) newOrder.equipmentId = plan.equipmentId;
+        if (plan.electricalAssetId) newOrder.electricalAssetId = plan.electricalAssetId;
+        if (plan.assigneeId) newOrder.assigneeId = plan.assigneeId;
+        if (plan.assigneeName) newOrder.assigneeName = plan.assigneeName;
+
         const docRef = await addDoc(collection(db, 'workOrders'), newOrder);
 
         // Nếu chu kỳ là 2 lần/tháng (thứ Hai tuần 2 và tuần 4): tự chuyển nextDue sang hạn kế tiếp
@@ -421,7 +515,7 @@ export async function checkAndGenerateMaintenanceWorkOrders(
             effectivePlanType === 'safety'
               ? 'Tự động tạo phiếu checklist an toàn'
               : 'Tự động tạo phiếu bảo dưỡng',
-          details: `Tạo từ kế hoạch "${plan.title}" (Hạn: ${targetDue})`,
+          details: `Tạo từ kế hoạch "${plan.title}" (Kỳ: ${targetDue}, hạn hoàn thành: ${workOrderDueYmd})`,
           timestamp: now,
         });
 
@@ -438,6 +532,9 @@ export async function checkAndGenerateMaintenanceWorkOrders(
         generatedCount++;
       } catch (e) {
         recentlyGeneratedKeys.delete(dedupeKey);
+        if (e instanceof WorkOrderCodeGenerationError) {
+          options?.onCodeError?.(WORK_ORDER_CODE_ERROR_MESSAGE);
+        }
         console.error('Error generating maintenance/safety workOrder:', e);
       }
     }

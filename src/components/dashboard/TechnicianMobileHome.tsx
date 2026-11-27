@@ -28,6 +28,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
+import { getTodayHoChiMinh, getWorkOrderDueYmd, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 import { PWAInstallBanner } from '../common/PWAInstallBanner';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
@@ -119,7 +120,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
     };
   }, []);
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getTodayHoChiMinh();
 
   // 1. My assigned work orders (single, multiple or team)
   const myWorkOrders = useMemo(() => {
@@ -168,13 +169,9 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
     }
   };
 
-  // 2. Overdue tasks (dueDate < today)
+  // 2. Overdue tasks (dueDate < today, excluding Chờ duyệt & Hoàn thành/Đã đóng)
   const overdueTasks = useMemo(() => {
-    return myWorkOrders.filter((w) => {
-      if (!w.dueDate || isWorkOrderCompleted(w)) return false;
-      const due = w.dueDate.split('T')[0];
-      return due < todayStr;
-    });
+    return myWorkOrders.filter((w) => isWorkOrderOverdue(w, todayStr));
   }, [myWorkOrders, todayStr]);
 
   // 3. Newly assigned tasks (status === 'Đã duyệt' or 'Mới')
@@ -188,7 +185,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
       if (isWorkOrderCompleted(w)) return false;
       if (w.orderType === 'maintenance') return true;
       if (w.dueDate) {
-        return w.dueDate.split('T')[0] <= todayStr;
+        return getWorkOrderDueYmd(w.dueDate) <= todayStr;
       }
       return false;
     });
@@ -214,7 +211,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
     const todayCount = myWorkOrders.filter((w) => {
       if (isWorkOrderCompleted(w)) return false;
       if (!w.dueDate) return true;
-      return w.dueDate.split('T')[0] <= todayStr;
+      return getWorkOrderDueYmd(w.dueDate) <= todayStr;
     }).length;
 
     if (todayCount === 0) {
@@ -287,7 +284,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
       list = myWorkOrders.filter((w) => {
         if (isWorkOrderCompleted(w)) return false;
         if (!w.dueDate) return true;
-        return w.dueDate.split('T')[0] <= todayStr;
+        return getWorkOrderDueYmd(w.dueDate) <= todayStr;
       });
     }
 
@@ -303,8 +300,8 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
 
     // Sort: Overdue first, then newly assigned, then by createdAt
     return [...list].sort((a, b) => {
-      const aOverdue = a.dueDate && a.dueDate.split('T')[0] < todayStr;
-      const bOverdue = b.dueDate && b.dueDate.split('T')[0] < todayStr;
+      const aOverdue = isWorkOrderOverdue(a, todayStr);
+      const bOverdue = isWorkOrderOverdue(b, todayStr);
       if (aOverdue && !bOverdue) return -1;
       if (!aOverdue && bOverdue) return 1;
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
@@ -710,7 +707,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
           <div className="space-y-2.5">
             {displayedTasks.map((wo) => {
               const isCompleted = isWorkOrderCompleted(wo);
-              const isOverdue = wo.dueDate && wo.dueDate.split('T')[0] < todayStr && !isCompleted;
+              const isOverdue = isWorkOrderOverdue(wo, todayStr);
               const isNew = wo.status === 'Đã duyệt' || wo.status === 'Mới';
 
               return (

@@ -1,12 +1,24 @@
 import {
   ChecklistResultItem,
+  LocationItem,
+  MaintenancePlan,
   MaintenancePlanType,
   PpmTemplateItem,
   SAFETY_SEVERITY_LEVELS,
   TemplateChecklistResultEntry,
+  UserProfile,
   WorkOrder,
+  getPlanType,
+  getWorkOrderAssigneeDisplay,
   isWorkOrderCompleted,
 } from '../types';
+import {
+  addDaysYmd,
+  calculateWorkOrderDueYmd,
+  getTodayHoChiMinh,
+  getWorkOrderDueYmd,
+  isWorkOrderOverdue,
+} from './maintenanceUtils';
 
 /**
  * Công việc dạng checklist chuẩn hóa (sinh từ mẫu Bảo dưỡng hoặc An toàn):
@@ -413,4 +425,352 @@ export function getLatestPlanCycleStatus(
     workOrderCode: latest.code,
     hasKC: stats.hasKC,
   };
+}
+
+// ============================================================================
+// NHẬN DIỆN PHIẾU ĐỊNH KỲ, BẢNG "KỲ NÀY" & "LỊCH SỬ" (BẢO DƯỠNG & AN TOÀN)
+// ============================================================================
+const CHILD_ITEM_TASK_REGEX = /_item\d+/i;
+
+/**
+ * Việc con phát sinh từ hạng mục không đạt (id hoặc code dạng <mã>_item<n>)
+ * KHÔNG được coi là phiếu định kỳ.
+ */
+export function isFailedChecklistChildOrder(
+  wo?: Pick<WorkOrder, 'id' | 'code'> | null
+): boolean {
+  if (!wo) return false;
+  const idStr = (wo.id || '').trim();
+  const codeStr = (wo.code || '').trim();
+  return CHILD_ITEM_TASK_REGEX.test(idStr) || CHILD_ITEM_TASK_REGEX.test(codeStr);
+}
+
+/**
+ * Nhận biết phiếu định kỳ Bảo dưỡng / An toàn:
+ * có checklistSnapshot (mảng không rỗng) hoặc planType là 'maintenance' / 'safety',
+ * loại trừ việc con tạo từ hạng mục không đạt (<mã>_item<n>).
+ */
+export function isPeriodicMaintenanceOrder(wo?: WorkOrder | null): boolean {
+  if (!wo) return false;
+  if (isFailedChecklistChildOrder(wo)) return false;
+  const hasSnapshot =
+    Array.isArray(wo.checklistSnapshot) && wo.checklistSnapshot.length > 0;
+  const hasPeriodicPlanType =
+    wo.planType === 'maintenance' || wo.planType === 'safety';
+  return hasSnapshot || hasPeriodicPlanType;
+}
+
+export function getPeriodicOrderType(wo?: WorkOrder | null): MaintenancePlanType {
+  if (wo?.planType === 'safety') return 'safety';
+  if (wo?.planType === 'maintenance') return 'maintenance';
+  if ((wo?.code || '').trim().toUpperCase().startsWith('AT-')) {
+    return 'safety';
+  }
+  return 'maintenance';
+}
+
+export function toHoChiMinhYmd(ts?: string | null): string {
+  if (!ts) return '';
+  const trimmed = ts.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const dt = new Date(trimmed);
+  if (Number.isNaN(dt.getTime())) {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    return match ? match[1] : '';
+  }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(dt);
+  const y = parts.find((p) => p.type === 'year')?.value;
+  const m = parts.find((p) => p.type === 'month')?.value;
+  const d = parts.find((p) => p.type === 'day')?.value;
+  return y && m && d ? `${y}-${m}-${d}` : '';
+}
+
+/**
+ * Ngày kế hoạch (kỳ) của phiếu định kỳ: dùng planDate/planDueDate nếu có,
+ * nếu app chưa lưu ngày kế hoạch trên phiếu thì dùng ngày tạo (Asia/Ho_Chi_Minh).
+ */
+export function getPeriodicOrderCycleYmd(wo: WorkOrder): string {
+  const withOptionalPlanDate = wo as WorkOrder & {
+    planDate?: string;
+    planDueDate?: string;
+  };
+  const explicit = withOptionalPlanDate.planDate || withOptionalPlanDate.planDueDate;
+  if (explicit) {
+    const ymd = toHoChiMinhYmd(explicit);
+    if (ymd) return ymd;
+  }
+  return toHoChiMinhYmd(wo.createdAt) || getWorkOrderDueYmd(wo.dueDate) || '';
+}
+
+export function getPeriodicOrderPerformer(
+  wo: WorkOrder,
+  technicians?: UserProfile[]
+): string {
+  const submitted = wo.submittedByName?.trim();
+  if (submitted) return submitted;
+  return getWorkOrderAssigneeDisplay(wo, technicians);
+}
+
+export type PeriodicDisplayStatus =
+  | 'Chưa tạo phiếu'
+  | 'Chưa làm'
+  | 'Đang làm'
+  | 'Chờ duyệt'
+  | 'Cần làm lại'
+  | 'Đã duyệt'
+  | 'Quá hạn';
+
+export interface PeriodicOrderStatusMeta {
+  status: PeriodicDisplayStatus;
+  badgeClass: string;
+  dotClass: string;
+  doneCount: number;
+  totalCount: number;
+  failCount: number;
+  hasKC: boolean;
+  progressText: string | null;
+  statusWithProgress: string;
+}
+
+export function getPeriodicOrderDisplayStatus(
+  wo: WorkOrder,
+  todayHcm: string = getTodayHoChiMinh()
+): PeriodicOrderStatusMeta {
+  const badge = getUnifiedChecklistBadgeInfo(wo);
+  const hasProgress = badge.hasChecklist && badge.totalCount > 0;
+  const progressText = hasProgress ? `${badge.doneCount}/${badge.totalCount}` : null;
+
+  let status: PeriodicDisplayStatus;
+  let badgeClass: string;
+  let dotClass: string;
+
+  if (isWorkOrderCompleted(wo)) {
+    status = 'Đã duyệt';
+    badgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    dotClass = 'bg-emerald-500';
+  } else if (wo.status === 'Chờ duyệt') {
+    status = 'Chờ duyệt';
+    badgeClass = 'bg-orange-50 text-orange-700 border-orange-200';
+    dotClass = 'bg-orange-500';
+  } else if (isWorkOrderOverdue(wo, todayHcm)) {
+    status = 'Quá hạn';
+    badgeClass = 'bg-rose-50 text-rose-700 border-rose-200';
+    dotClass = 'bg-rose-500';
+  } else if (wo.status === 'Đang xử lý' && Boolean(wo.approvalNote?.trim())) {
+    status = 'Cần làm lại';
+    badgeClass = 'bg-amber-50 text-amber-800 border-amber-300';
+    dotClass = 'bg-amber-500';
+  } else if (
+    wo.status === 'Đang xử lý' ||
+    wo.status === 'Chờ vật tư' ||
+    badge.doneCount > 0
+  ) {
+    status = 'Đang làm';
+    badgeClass = 'bg-sky-50 text-sky-700 border-sky-200';
+    dotClass = 'bg-sky-500';
+  } else {
+    status = 'Chưa làm';
+    badgeClass = 'bg-slate-100 text-slate-700 border-slate-300';
+    dotClass = 'bg-slate-400';
+  }
+
+  const statusWithProgress =
+    progressText && status !== 'Chưa làm' ? `${status} ${progressText}` : status;
+
+  return {
+    status,
+    badgeClass,
+    dotClass,
+    doneCount: badge.doneCount,
+    totalCount: badge.totalCount,
+    failCount: badge.failCount,
+    hasKC: badge.hasKC,
+    progressText,
+    statusWithProgress,
+  };
+}
+
+export interface PeriodicSiteCycleCell {
+  planType: MaintenancePlanType;
+  hasPlan: boolean;
+  workOrder: WorkOrder | null;
+  status: PeriodicDisplayStatus | 'Chưa có kế hoạch';
+  statusLabel: string;
+  badgeClass: string;
+  dueDateYmd: string;
+  cycleYmd: string;
+  performerName: string;
+  doneCount: number;
+  totalCount: number;
+  failCount: number;
+  hasKC: boolean;
+  isReworkOverdueHint?: boolean;
+}
+
+export interface PeriodicSiteCycleRow {
+  locationId: string;
+  locationName: string;
+  maintenance: PeriodicSiteCycleCell;
+  safety: PeriodicSiteCycleCell;
+}
+
+/**
+ * Xây dựng bảng trạng thái "Kỳ này" theo từng cơ sở có kế hoạch (gồm cả cơ sở 55)
+ * với 2 cột: Bảo dưỡng và An toàn.
+ */
+export function buildPeriodicCurrentCycleRows(params: {
+  plans: MaintenancePlan[];
+  workOrders: WorkOrder[];
+  locations: LocationItem[];
+  technicians?: UserProfile[];
+  todayHcm?: string;
+}): PeriodicSiteCycleRow[] {
+  const {
+    plans,
+    workOrders,
+    locations,
+    technicians = [],
+    todayHcm = getTodayHoChiMinh(),
+  } = params;
+  const maxCycleYmd = addDaysYmd(todayHcm, 3);
+
+  const locationMap = new Map<string, LocationItem>();
+  locations.forEach((l) => locationMap.set(l.id, l));
+
+  const planById = new Map<string, MaintenancePlan>();
+  plans.forEach((p) => planById.set(p.id, p));
+
+  const periodicOrders = workOrders.filter(isPeriodicMaintenanceOrder);
+
+  // Tập hợp mọi cơ sở có kế hoạch (ưu tiên giữ đủ kể cả kế hoạch đang tạm dừng hoặc phiếu đang có)
+  const siteIdSet = new Set<string>();
+  plans.forEach((p) => {
+    if (p.locationId) siteIdSet.add(p.locationId);
+  });
+  periodicOrders.forEach((wo) => {
+    const cycleYmd = getPeriodicOrderCycleYmd(wo);
+    if (wo.locationId && (!cycleYmd || cycleYmd <= maxCycleYmd)) {
+      siteIdSet.add(wo.locationId);
+    }
+  });
+
+  const buildCell = (
+    siteId: string,
+    planType: MaintenancePlanType
+  ): PeriodicSiteCycleCell => {
+    const sitePlans = plans.filter(
+      (p) => p.locationId === siteId && getPlanType(p) === planType
+    );
+    const activeSitePlans = sitePlans.filter((p) => p.active);
+    const preferredPlans = activeSitePlans.length > 0 ? activeSitePlans : sitePlans;
+    const sortedPlans = [...preferredPlans].sort((a, b) =>
+      (a.nextDue || '9999-99-99').localeCompare(b.nextDue || '9999-99-99')
+    );
+    const primaryPlan = sortedPlans[0];
+
+    const matchingOrders = periodicOrders.filter((wo) => {
+      if (getPeriodicOrderType(wo) !== planType) return false;
+      const woSiteId =
+        wo.locationId ||
+        (wo.planId ? planById.get(wo.planId)?.locationId : '') ||
+        '';
+      if (woSiteId !== siteId) return false;
+      const cycleYmd = getPeriodicOrderCycleYmd(wo);
+      if (cycleYmd && cycleYmd > maxCycleYmd) return false;
+      return true;
+    });
+
+    if (matchingOrders.length > 0) {
+      matchingOrders.sort((a, b) => {
+        const cycleA = getPeriodicOrderCycleYmd(a);
+        const cycleB = getPeriodicOrderCycleYmd(b);
+        if (cycleA !== cycleB) return cycleB.localeCompare(cycleA);
+        const msA = new Date(a.createdAt || a.dueDate || 0).getTime() || 0;
+        const msB = new Date(b.createdAt || b.dueDate || 0).getTime() || 0;
+        return msB - msA;
+      });
+
+      const latestWo = matchingOrders[0];
+      const meta = getPeriodicOrderDisplayStatus(latestWo, todayHcm);
+
+      return {
+        planType,
+        hasPlan: true,
+        workOrder: latestWo,
+        status: meta.status,
+        statusLabel: meta.statusWithProgress,
+        badgeClass: meta.badgeClass,
+        dueDateYmd: getWorkOrderDueYmd(latestWo.dueDate),
+        cycleYmd: getPeriodicOrderCycleYmd(latestWo),
+        performerName: getPeriodicOrderPerformer(latestWo, technicians),
+        doneCount: meta.doneCount,
+        totalCount: meta.totalCount,
+        failCount: meta.failCount,
+        hasKC: planType === 'safety' ? meta.hasKC : false,
+        isReworkOverdueHint:
+          meta.status === 'Quá hạn' && Boolean(latestWo.approvalNote?.trim()),
+      };
+    }
+
+    if (primaryPlan) {
+      const plannedDueYmd = primaryPlan.nextDue
+        ? calculateWorkOrderDueYmd(primaryPlan.nextDue, primaryPlan.completionDays)
+        : '';
+      return {
+        planType,
+        hasPlan: true,
+        workOrder: null,
+        status: 'Chưa tạo phiếu',
+        statusLabel: 'Chưa tạo phiếu',
+        badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+        dueDateYmd: plannedDueYmd,
+        cycleYmd: primaryPlan.nextDue ? primaryPlan.nextDue.slice(0, 10) : '',
+        performerName: primaryPlan.assigneeName || 'Chưa gán',
+        doneCount: 0,
+        totalCount: 0,
+        failCount: 0,
+        hasKC: false,
+      };
+    }
+
+    return {
+      planType,
+      hasPlan: false,
+      workOrder: null,
+      status: 'Chưa có kế hoạch',
+      statusLabel: 'Chưa có kế hoạch',
+      badgeClass: 'bg-slate-50 text-slate-400 border-slate-200/70',
+      dueDateYmd: '',
+      cycleYmd: '',
+      performerName: '',
+      doneCount: 0,
+      totalCount: 0,
+      failCount: 0,
+      hasKC: false,
+    };
+  };
+
+  const rows: PeriodicSiteCycleRow[] = Array.from(siteIdSet).map((siteId) => {
+    const loc = locationMap.get(siteId);
+    const locationName = loc?.name || `Cơ sở (${siteId})`;
+    return {
+      locationId: siteId,
+      locationName,
+      maintenance: buildCell(siteId, 'maintenance'),
+      safety: buildCell(siteId, 'safety'),
+    };
+  });
+
+  rows.sort((a, b) =>
+    a.locationName.localeCompare(b.locationName, 'vi', { numeric: true })
+  );
+
+  return rows;
 }

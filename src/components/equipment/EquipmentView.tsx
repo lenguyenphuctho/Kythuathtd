@@ -720,9 +720,9 @@ export const EquipmentView: React.FC<EquipmentViewProps> = ({
                                       {beforePhotos.map((p) => (
                                         <img
                                           key={p.id}
-                                          src={p.dataUrl}
+                                          src={p.dataUrl || p.thumb}
                                           alt="Ảnh trước"
-                                          onClick={() => setSelectedEnlargedPhoto(p.dataUrl)}
+                                          onClick={() => setSelectedEnlargedPhoto(p.dataUrl || p.thumb || null)}
                                           className="w-20 h-16 object-cover rounded-xl border border-slate-200 cursor-pointer hover:opacity-85 transition-opacity"
                                         />
                                       ))}
@@ -744,9 +744,9 @@ export const EquipmentView: React.FC<EquipmentViewProps> = ({
                                       {afterPhotos.map((p) => (
                                         <img
                                           key={p.id}
-                                          src={p.dataUrl}
+                                          src={p.dataUrl || p.thumb}
                                           alt="Ảnh sau"
-                                          onClick={() => setSelectedEnlargedPhoto(p.dataUrl)}
+                                          onClick={() => setSelectedEnlargedPhoto(p.dataUrl || p.thumb || null)}
                                           className="w-20 h-16 object-cover rounded-xl border border-emerald-300 ring-1 ring-emerald-400 cursor-pointer hover:opacity-85 transition-opacity"
                                         />
                                       ))}

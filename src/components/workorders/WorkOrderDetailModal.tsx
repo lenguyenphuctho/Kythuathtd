@@ -33,6 +33,7 @@ import {
   Wrench,
   Loader2,
   Video,
+  Download,
 } from 'lucide-react';
 import {
   WorkOrder,
@@ -63,7 +64,7 @@ import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { ZaloShareModal } from './ZaloShareModal';
 import { formatDate, formatDateTime, formatRelativeTime, formatCurrency } from '../../utils/formatters';
-import { exportWorkOrderSlipPdf } from '../../utils/exportUtils';
+import { exportWorkOrderSlipPdf, isMobileOrTabletDevice } from '../../utils/exportUtils';
 import { uploadWorkOrderToDrive } from '../../services/googleDriveService';
 import { PhotoSection } from './PhotoSection';
 import { VideoSection } from './VideoSection';
@@ -84,7 +85,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType, reportDatabaseError } from '../../services/firebase';
 import { InventoryItem, WorkOrderMaterial, ChecklistResultItem, MaintenancePlan, TemplateChecklistSummary, TemplateChecklistResultEntry } from '../../types';
-import { calculateNextDueDate, getTodayHoChiMinh, getWorkOrderDueYmd } from '../../utils/maintenanceUtils';
+import { calculateNextDueDate, getFrequencyLabel, getTodayHoChiMinh, getWorkOrderDueYmd, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 import {
   isTemplateChecklistOrder,
   computeTemplateChecklistStats,
@@ -187,6 +188,13 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   );
   const [isSavingOrigin, setIsSavingOrigin] = useState(false);
 
+  // Single WorkOrder dueDate editing state (Admin only, uncompleted orders)
+  const [isEditingSingleDueDate, setIsEditingSingleDueDate] = useState(false);
+  const [singleDueDateInput, setSingleDueDateInput] = useState(
+    workOrder ? getWorkOrderDueYmd(workOrder.dueDate) : ''
+  );
+  const [isSavingSingleDueDate, setIsSavingSingleDueDate] = useState(false);
+
   useEffect(() => {
     if (workOrder) {
       const orig = getWorkOrderOrigin(workOrder);
@@ -226,6 +234,8 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   // Work order slip PDF export state
   const [isExportingSlip, setIsExportingSlip] = useState(false);
   const [companyProfile, setCompanyProfile] = useState<CompanySettings | undefined>(undefined);
+  const [planFrequencyLabel, setPlanFrequencyLabel] = useState<string | undefined>(undefined);
+  const isMobileOrTablet = useMemo(() => isMobileOrTabletDevice(), []);
 
   // Google Drive state (Admin only)
   const [isSavingToDrive, setIsSavingToDrive] = useState(false);
@@ -316,7 +326,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     setCostNote(workOrder.costNote || '');
     setEditTitle(workOrder.title || '');
     setEditDescription(workOrder.description || '');
-    setEditDueDate(workOrder.dueDate ? workOrder.dueDate.split('T')[0] : '');
+    setEditDueDate(getWorkOrderDueYmd(workOrder.dueDate));
+    setIsEditingSingleDueDate(false);
+    setSingleDueDateInput(getWorkOrderDueYmd(workOrder.dueDate));
 
     // Populate legacy manual checklist from workOrder (chỉ dùng cho việc cũ không có checklistSnapshot)
     if (isTemplateChecklistOrder(workOrder)) {
@@ -411,6 +423,23 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       }
     });
 
+    // 6. Fetch linked MaintenancePlan frequency label (for checklist PDF slip)
+    setPlanFrequencyLabel(undefined);
+    if (workOrder.planId && (isAdmin || isTechnician)) {
+      getDoc(doc(db, 'maintenancePlans', workOrder.planId))
+        .then((planSnap) => {
+          if (planSnap.exists()) {
+            const p = planSnap.data() as MaintenancePlan;
+            if (p.frequencyType) {
+              setPlanFrequencyLabel(getFrequencyLabel(p.frequencyType, p.frequencyValue || 1));
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore if plan was deleted or permission denied
+        });
+    }
+
     return () => {
       unsubPhotos();
       unsubComments();
@@ -418,7 +447,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       unsubMaterials();
       unsubVideos();
     };
-  }, [workOrder?.id, isAdmin, isTechnician]);
+  }, [workOrder?.id, workOrder?.planId, isAdmin, isTechnician]);
 
   if (!workOrder) return null;
 
@@ -702,6 +731,57 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     }
   };
 
+  const handleSaveSingleDueDate = async () => {
+    if (!userProfile || !workOrder || !isAdmin || isWorkOrderCompleted(workOrder)) {
+      onError('Chỉ Quản trị viên mới có quyền sửa hạn hoàn thành của công việc chưa hoàn thành.');
+      return;
+    }
+    const nextYmd = singleDueDateInput.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextYmd)) {
+      onError('Vui lòng chọn ngày hạn hoàn thành hợp lệ.');
+      return;
+    }
+    const prevYmd = getWorkOrderDueYmd(workOrder.dueDate);
+    if (nextYmd === prevYmd) {
+      setIsEditingSingleDueDate(false);
+      return;
+    }
+
+    try {
+      setIsSavingSingleDueDate(true);
+      const now = new Date().toISOString();
+      await updateDoc(doc(db, 'workOrders', workOrder.id), {
+        dueDate: `${nextYmd}T10:00:00.000Z`,
+        updatedAt: now,
+      });
+
+      const prevLabel = prevYmd ? formatDate(prevYmd) : 'Không đặt hạn';
+      const nextLabel = formatDate(nextYmd);
+      await addDoc(collection(db, 'workOrderHistory'), {
+        workOrderId: workOrder.id,
+        actorId: userProfile.uid,
+        actorName: userProfile.displayName,
+        action: 'Cập nhật hạn hoàn thành',
+        details: `${userProfile.displayName} đã đổi hạn hoàn thành từ ${prevLabel} sang ${nextLabel}`,
+        timestamp: now,
+      });
+
+      onSuccessToast(`Đã cập nhật hạn hoàn thành thành ${nextLabel}`);
+      setIsEditingSingleDueDate(false);
+      onWorkOrderUpdated();
+      triggerPushNotification('order_updated', workOrder.id, {
+        actorName: userProfile.displayName,
+        changes: `đổi hạn hoàn thành thành ${nextLabel}`,
+      });
+    } catch (err) {
+      console.error('Failed to update dueDate:', err);
+      handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
+      onError('Không thể cập nhật hạn hoàn thành');
+    } finally {
+      setIsSavingSingleDueDate(false);
+    }
+  };
+
   // Technician saves edits on their self-created task before completion
   const handleSaveSelfCreatedEdit = async () => {
     if (!userProfile || !workOrder) return;
@@ -712,12 +792,15 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     try {
       setIsSavingSelfCreated(true);
       const now = new Date().toISOString();
+      const prevDueYmd = getWorkOrderDueYmd(workOrder.dueDate);
+      const nextDueYmd = editDueDate.trim();
       const updates: Partial<WorkOrder> = {
         title: editTitle.trim(),
         description: editDescription.trim(),
       };
-      if (editDueDate) {
-        updates.dueDate = editDueDate + 'T18:00:00';
+      const dueChangedByAdmin = Boolean(isAdmin && nextDueYmd && nextDueYmd !== prevDueYmd);
+      if (isAdmin && nextDueYmd) {
+        updates.dueDate = `${nextDueYmd}T10:00:00.000Z`;
       }
       await updateDoc(doc(db, 'workOrders', workOrder.id), updates);
       await addDoc(collection(db, 'workOrderHistory'), {
@@ -725,7 +808,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         actorId: userProfile.uid,
         actorName: userProfile.displayName,
         action: 'Sửa thông tin việc tự tạo',
-        details: `Cập nhật tiêu đề/mô tả/hạn hoàn thành`,
+        details: dueChangedByAdmin
+          ? `Cập nhật tiêu đề/mô tả và đổi hạn hoàn thành từ ${prevDueYmd ? formatDate(prevDueYmd) : 'Không đặt hạn'} sang ${formatDate(nextDueYmd)}`
+          : 'Cập nhật tiêu đề/mô tả công việc',
         timestamp: now,
       });
       onSuccessToast('Đã lưu thay đổi thông tin công việc');
@@ -733,7 +818,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       onWorkOrderUpdated();
       triggerPushNotification('order_updated', workOrder.id, {
         actorName: userProfile.displayName,
-        changes: 'sửa thông tin (hạn xử lý/tiêu đề/mô tả)',
+        changes: dueChangedByAdmin
+          ? 'sửa thông tin (hạn xử lý/tiêu đề/mô tả)'
+          : 'sửa thông tin (tiêu đề/mô tả)',
       });
     } catch (err) {
       console.error(err);
@@ -1181,21 +1268,48 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     }
   };
 
-  const handleExportSlip = async () => {
+  const handleExportSlip = async (forceDownload = false) => {
     if (!workOrder) return;
     try {
       setIsExportingSlip(true);
-      await exportWorkOrderSlipPdf({
-        workOrder,
-        companyProfile,
-        locationName: location?.name,
-        equipmentName: equipment ? `${equipment.code} - ${equipment.name}` : undefined,
-        materials,
-        videos,
-        checklist: isTemplateChecklist ? toPrintableChecklistItems(workOrder) : checklist,
-        technicianName: workOrder.assigneeName,
-      });
-      onSuccessToast(`Đã xuất phiếu công việc: ${workOrder.code}.pdf`);
+      let resolvedFreq = planFrequencyLabel;
+      if (!resolvedFreq && workOrder.planId && (isAdmin || isTechnician)) {
+        try {
+          const planSnap = await getDoc(doc(db, 'maintenancePlans', workOrder.planId));
+          if (planSnap.exists()) {
+            const p = planSnap.data() as MaintenancePlan;
+            if (p.frequencyType) {
+              resolvedFreq = getFrequencyLabel(p.frequencyType, p.frequencyValue || 1);
+              setPlanFrequencyLabel(resolvedFreq);
+            }
+          }
+        } catch {
+          // Ignore if plan deleted or inaccessible
+        }
+      }
+
+      const exportResult = await exportWorkOrderSlipPdf(
+        {
+          workOrder,
+          companyProfile,
+          locationName: location?.name,
+          equipmentName: equipment ? `${equipment.code} - ${equipment.name}` : undefined,
+          materials,
+          videos,
+          checklist: isTemplateChecklist ? toPrintableChecklistItems(workOrder) : checklist,
+          technicianName: getWorkOrderAssigneeDisplay(workOrder, staffUsers),
+          planFrequencyLabel: resolvedFreq,
+          history,
+        },
+        { forceDownload }
+      );
+
+      if (exportResult === 'downloaded') {
+        onSuccessToast(`Đã tải xuống: Phieu_${workOrder.code}.pdf`);
+      } else if (exportResult === 'shared') {
+        onSuccessToast(`Đã xuất phiếu công việc: Phieu_${workOrder.code}.pdf`);
+      }
+      // Nếu exportResult === 'cancelled' (người dùng hủy hộp chia sẻ): không báo lỗi
     } catch (err) {
       console.error('Error exporting slip PDF:', err);
       onError('Không thể xuất phiếu công việc PDF');
@@ -1311,14 +1425,30 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               )}
               <button
                 type="button"
-                onClick={handleExportSlip}
+                onClick={() => handleExportSlip(false)}
                 disabled={isExportingSlip}
-                className="px-3 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation"
-                title="Xuất phiếu công việc chi tiết PDF (A4 chuẩn font tiếng Việt)"
+                className="px-3 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
+                title={
+                  isMobileOrTablet
+                    ? `Chia sẻ hoặc xuất phiếu PDF (Phieu_${workOrder.code}.pdf)`
+                    : `Tải xuống thẳng phiếu PDF (Phieu_${workOrder.code}.pdf)`
+                }
               >
                 <FileText className="w-4 h-4 text-rose-600" />
                 <span>{isExportingSlip ? 'Đang tạo...' : 'Xuất phiếu PDF'}</span>
               </button>
+              {isMobileOrTablet && (
+                <button
+                  type="button"
+                  onClick={() => handleExportSlip(true)}
+                  disabled={isExportingSlip}
+                  className="px-2.5 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
+                  title={`Tải thẳng file Phieu_${workOrder.code}.pdf về máy`}
+                >
+                  <Download className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Tải về</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -1546,25 +1676,27 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 </span>
               </button>
             )}
-            <button
-              onClick={() => setActiveTab('photos')}
-              className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
-                activeTab === 'photos'
-                  ? 'border-blue-600 text-blue-600 font-bold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <span>Ảnh trước/sau</span>
-              <span
-                className={`text-[11px] px-1.5 py-0.2 rounded-full ${
-                  beforePhotos.length > 0 && afterPhotos.length > 0
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-amber-100 text-amber-800'
+            {!isTemplateChecklist && (
+              <button
+                onClick={() => setActiveTab('photos')}
+                className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
+                  activeTab === 'photos'
+                    ? 'border-blue-600 text-blue-600 font-bold'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
-                {beforePhotos.length + afterPhotos.length}
-              </span>
-            </button>
+                <span>Ảnh trước/sau</span>
+                <span
+                  className={`text-[11px] px-1.5 py-0.2 rounded-full ${
+                    beforePhotos.length > 0 && afterPhotos.length > 0
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {beforePhotos.length + afterPhotos.length}
+                </span>
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('videos')}
               className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
@@ -1672,6 +1804,14 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                           (isAdmin ||
                             (!isFinishedOrder &&
                               isTechnician &&
+                              isWorkOrderAssignedTo(workOrder, userProfile?.uid)))
+                      )}
+                      canEditPhotos={Boolean(
+                        !readOnly &&
+                          workOrder.status !== 'Chờ duyệt' &&
+                          !isFinishedOrder &&
+                          (isAdmin ||
+                            (isTechnician &&
                               isWorkOrderAssignedTo(workOrder, userProfile?.uid)))
                       )}
                       isSubmittingApproval={isUpdatingStatus}
@@ -1846,12 +1986,19 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
 
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">Hạn hoàn thành</label>
-                      <input
-                        type="date"
-                        value={editDueDate}
-                        onChange={(e) => setEditDueDate(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-purple-500 bg-white"
-                      />
+                      {isAdmin ? (
+                        <input
+                          type="date"
+                          value={editDueDate}
+                          onChange={(e) => setEditDueDate(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-purple-500 bg-white"
+                        />
+                      ) : (
+                        <div className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-100 text-xs text-slate-600 flex items-center justify-between gap-2">
+                          <span>{workOrder.dueDate ? formatDate(getWorkOrderDueYmd(workOrder.dueDate) || workOrder.dueDate) : 'Không đặt hạn'}</span>
+                          <span className="text-[11px] text-slate-400">Chỉ Admin được sửa hạn</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-end gap-2 pt-2">
@@ -1860,7 +2007,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                         onClick={() => {
                           setEditTitle(workOrder.title || '');
                           setEditDescription(workOrder.description || '');
-                          setEditDueDate(workOrder.dueDate ? workOrder.dueDate.split('T')[0] : '');
+                          setEditDueDate(getWorkOrderDueYmd(workOrder.dueDate));
                           setIsEditingSelfCreated(false);
                         }}
                         className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-100"
@@ -2406,13 +2553,68 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                   </div>
 
                   <div>
-                    <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                      Hạn hoàn thành
-                    </span>
-                    <div className="flex items-center gap-2 text-slate-700">
-                      <Clock className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span>{workOrder.dueDate ? formatDate(workOrder.dueDate) : 'Không đặt hạn'}</span>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider block">
+                        Hạn hoàn thành
+                      </span>
+                      {isAdmin && !isFinishedOrder && !readOnly && !isEditingSingleDueDate && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSingleDueDateInput(getWorkOrderDueYmd(workOrder.dueDate) || getTodayHoChiMinh());
+                            setIsEditingSingleDueDate(true);
+                          }}
+                          className="text-[11px] font-bold text-blue-600 hover:text-blue-800 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg hover:bg-blue-50 transition-colors"
+                        >
+                          <Edit className="w-3 h-3" />
+                          <span>Sửa hạn</span>
+                        </button>
+                      )}
                     </div>
+
+                    {isAdmin && !isFinishedOrder && !readOnly && isEditingSingleDueDate ? (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <input
+                          type="date"
+                          value={singleDueDateInput}
+                          onChange={(e) => setSingleDueDateInput(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-xl border border-blue-300 text-xs font-semibold text-slate-900 bg-white focus:ring-2 focus:ring-blue-500 font-mono"
+                        />
+                        <button
+                          type="button"
+                          disabled={isSavingSingleDueDate}
+                          onClick={handleSaveSingleDueDate}
+                          className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {isSavingSingleDueDate ? 'Đang lưu...' : 'Lưu'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingSingleDueDate}
+                          onClick={() => {
+                            setSingleDueDateInput(getWorkOrderDueYmd(workOrder.dueDate));
+                            setIsEditingSingleDueDate(false);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-100 text-xs font-semibold"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-slate-700 flex-wrap">
+                        <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+                        <span className={isWorkOrderOverdue(workOrder) ? 'font-bold text-rose-600' : ''}>
+                          {workOrder.dueDate
+                            ? formatDate(getWorkOrderDueYmd(workOrder.dueDate) || workOrder.dueDate)
+                            : 'Không đặt hạn'}
+                        </span>
+                        {isWorkOrderOverdue(workOrder) && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">
+                            Quá hạn
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -2668,7 +2870,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               </div>
             )}
 
-            {activeTab === 'photos' && (
+            {!isTemplateChecklist && activeTab === 'photos' && (
               <PhotoSection
                 workOrderId={workOrder.id}
                 photos={photos}

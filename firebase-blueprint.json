@@ -378,6 +378,32 @@
         "assignedRole": { "type": "string", "enum": ["admin", "technician", "requester", "viewer"] }
       },
       "required": ["email", "name", "requestedAt", "status"]
+    },
+    "KtSummaryReport": {
+      "title": "KtSummaryReport",
+      "description": "Pre-aggregated non-PII, non-cost technical summary document per site for executive dashboard",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "generatedAt": { "type": "string" },
+        "generatedAtText": { "type": "string" },
+        "sites": { "type": "object" },
+        "total": { "type": "object" }
+      },
+      "required": ["schemaVersion", "generatedAt", "generatedAtText", "sites", "total"]
+    },
+    "AdminKtSummaryConfig": {
+      "title": "AdminKtSummaryConfig",
+      "description": "Admin-only configuration storing random summary document ID and metric toggles",
+      "type": "object",
+      "properties": {
+        "summaryDocId": { "type": "string" },
+        "enabledMetrics": { "type": "object" },
+        "lastSyncedAt": { "type": "string" },
+        "lastSyncedAtText": { "type": "string" },
+        "lastContentHash": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -468,6 +494,14 @@
     "/systemSettings/{settingId}": {
       "schema": "CompanySettings",
       "description": "System branding and company information"
+    },
+    "/kyThuatTongHop/{docId}": {
+      "schema": "KtSummaryReport",
+      "description": "Non-PII technical summary document keyed by random 32-char ID"
+    },
+    "/adminOnly/{docId}": {
+      "schema": "AdminKtSummaryConfig",
+      "description": "Admin-only internal sync configuration"
     }
   }
 }

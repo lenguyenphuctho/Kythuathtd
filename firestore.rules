@@ -433,5 +433,17 @@ service cloud.firestore {
       );
       allow update, delete: if isAdmin();
     }
+
+    // Tài liệu tổng hợp KT-CSVC (không chứa chi phí, không PII; chỉ cho phép get trực tiếp theo mã, cấm list, chỉ Admin ghi)
+    match /kyThuatTongHop/{docId} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Cấu hình nội bộ chỉ Admin (lưu mã tài liệu tổng hợp & cấu hình bật/tắt chỉ số)
+    match /adminOnly/{docId} {
+      allow read, write: if isAdmin();
+    }
   }
 }

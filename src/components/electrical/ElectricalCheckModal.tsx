@@ -15,6 +15,11 @@ import { collection, addDoc, doc, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../services/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { triggerPushNotification } from '../../services/pushNotificationService';
+import {
+  generateNextWorkOrderCode,
+  WorkOrderCodeGenerationError,
+  WORK_ORDER_CODE_ERROR_MESSAGE,
+} from '../../services/workOrderCodeService';
 
 interface ElectricalCheckModalProps {
   isOpen: boolean;
@@ -109,9 +114,7 @@ export const ElectricalCheckModal: React.FC<ElectricalCheckModalProps> = ({
 
       // If not passed and user checked autoCreateWorkOrder: create workOrder immediately
       if (result === 'khong_dat' && autoCreateWorkOrder) {
-        const year = new Date().getFullYear();
-        const rand = Math.floor(1000 + Math.random() * 9000);
-        const woCode = `SC-DIEN-${year}-${rand}`;
+        const woCode = await generateNextWorkOrderCode('SC-DIEN', new Date());
 
         const failedItems = checklist
           .filter((c) => !c.passed)
@@ -198,8 +201,13 @@ export const ElectricalCheckModal: React.FC<ElectricalCheckModalProps> = ({
       onClose();
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.CREATE, 'electricalChecks');
-      onError('Không thể lưu phiếu kiểm tra an toàn điện');
+      if (err instanceof WorkOrderCodeGenerationError) {
+        handleFirestoreError(err.cause || err, OperationType.WRITE, 'workOrderCounters');
+        onError(WORK_ORDER_CODE_ERROR_MESSAGE);
+      } else {
+        handleFirestoreError(err, OperationType.CREATE, 'electricalChecks');
+        onError('Không thể lưu phiếu kiểm tra an toàn điện');
+      }
     } finally {
       setIsSubmitting(false);
     }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginView } from './components/auth/LoginView';
 import { Navbar } from './components/common/Navbar';
@@ -49,12 +49,19 @@ import {
   ElectricalCheck,
   AllowedUser,
   AccessRequest,
+  AdminKtSummaryConfig,
   isWorkOrderCompleted,
   getEffectiveTechnicians,
 } from './types';
 import { checkAndGenerateMaintenanceWorkOrders } from './utils/maintenanceUtils';
 import {
+  subscribeAdminKtSummaryConfig,
+  syncKtSummaryIfNeeded,
+} from './services/ktSummaryService';
+import {
   collection,
+  doc,
+  getDoc,
   onSnapshot,
   query,
   where,
@@ -165,6 +172,8 @@ function MainApp() {
   const [meterReadings, setMeterReadings] = useState<MeterReading[]>([]);
   const [electricalChecks, setElectricalChecks] = useState<ElectricalCheck[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(true);
+  const [adminKtSummaryConfig, setAdminKtSummaryConfig] = useState<AdminKtSummaryConfig | null>(null);
+  const [hasLoadedKtSummaryConfig, setHasLoadedKtSummaryConfig] = useState(false);
 
   // Cross-component modals
   const [quickCreateSource, setQuickCreateSource] = useState<WorkOrderSource | null>(null);
@@ -208,74 +217,149 @@ function MainApp() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // Deep linking support (?cv=<code_or_id> or ?orderId=<id>) - Requirement 3
+  // Deep linking support (?cv=<code_or_id> or ?orderId=<id>)
+  const DEEP_LINK_ID_REGEX = /^[A-Za-z0-9_-]{1,40}$/;
+
   const [deepLinkParam, setDeepLinkParam] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const urlParams = new URLSearchParams(window.location.search);
-    const cvFromUrl = urlParams.get('cv');
-    const orderIdFromUrl = urlParams.get('orderId');
-    const initialTarget = cvFromUrl || orderIdFromUrl;
-    if (initialTarget) {
-      sessionStorage.setItem('pendingWorkOrderParam', initialTarget);
-      return initialTarget;
+    const hasCv = urlParams.has('cv');
+    const hasOrderId = urlParams.has('orderId');
+    const rawTarget = (urlParams.get('cv') || urlParams.get('orderId') || '').trim();
+
+    if (hasCv || hasOrderId) {
+      if (DEEP_LINK_ID_REGEX.test(rawTarget)) {
+        sessionStorage.setItem('pendingWorkOrderParam', rawTarget);
+        sessionStorage.removeItem('pendingWorkOrderInvalid');
+        return rawTarget;
+      } else {
+        sessionStorage.removeItem('pendingWorkOrderParam');
+        sessionStorage.removeItem('pendingOrderId');
+        sessionStorage.setItem('pendingWorkOrderInvalid', '1');
+        return null;
+      }
     }
-    return sessionStorage.getItem('pendingWorkOrderParam') || sessionStorage.getItem('pendingOrderId');
+
+    const stored = (sessionStorage.getItem('pendingWorkOrderParam') || sessionStorage.getItem('pendingOrderId') || '').trim();
+    if (stored && DEEP_LINK_ID_REGEX.test(stored)) {
+      return stored;
+    }
+    return null;
   });
 
-  useEffect(() => {
-    // If no deep link param, still loading data, no profile, or user is still waiting for approval, wait (keep param stored)
-    if (!deepLinkParam || isLoadingData || !currentUser || !userProfile || isPendingApproval) return;
+  const [deepLinkInvalid, setDeepLinkInvalid] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return sessionStorage.getItem('pendingWorkOrderInvalid') === '1';
+  });
 
-    const trimmedTarget = deepLinkParam.trim().toLowerCase();
+  const deepLinkCheckingRef = useRef<string | null>(null);
+
+  // Strip ?cv and ?orderId from URL immediately on mount (even before login)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history?.replaceState) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('cv') || url.searchParams.has('orderId')) {
+      url.searchParams.delete('cv');
+      url.searchParams.delete('orderId');
+      const cleanUrl = url.pathname + (url.search ? url.search : '') + url.hash;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authLoading || !currentUser || !userProfile || isPendingApproval || userProfile.disabled) {
+      return;
+    }
+
+    if (deepLinkInvalid) {
+      addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+      sessionStorage.removeItem('pendingWorkOrderInvalid');
+      sessionStorage.removeItem('pendingWorkOrderParam');
+      sessionStorage.removeItem('pendingOrderId');
+      setDeepLinkInvalid(false);
+      return;
+    }
+
+    if (!deepLinkParam || isLoadingData) return;
+
+    const trimmedTarget = deepLinkParam.trim();
+    const clearDeepLink = () => {
+      sessionStorage.removeItem('pendingWorkOrderParam');
+      sessionStorage.removeItem('pendingOrderId');
+      sessionStorage.removeItem('pendingWorkOrderInvalid');
+      deepLinkCheckingRef.current = null;
+      setDeepLinkParam(null);
+    };
+
+    const checkCanViewOrder = (wo: WorkOrder): boolean =>
+      isAdmin ||
+      isTechnician ||
+      isViewer ||
+      wo.requesterId === currentUser.uid ||
+      Boolean(
+        userLocationIds &&
+          ((wo.locationId && userLocationIds.includes(wo.locationId)) ||
+            (wo.requestingStoreId && userLocationIds.includes(wo.requestingStoreId)))
+      );
+
+    const lowerTarget = trimmedTarget.toLowerCase();
     const targetOrder = workOrders.find(
-      (w) => w.code.toLowerCase() === trimmedTarget || w.id.toLowerCase() === trimmedTarget
+      (w) =>
+        w.id === trimmedTarget ||
+        w.id.toLowerCase() === lowerTarget ||
+        (w.code || '').toLowerCase() === lowerTarget
     );
 
     if (targetOrder) {
-      // Permission check:
-      // Admin, Technician, Viewer can view all orders
-      // Requester can view their own requests OR requests belonging to their assigned locations
-      const isAllowed =
-        isAdmin ||
-        isTechnician ||
-        isViewer ||
-        targetOrder.requesterId === currentUser.uid ||
-        Boolean(
-          userLocationIds &&
-          ((targetOrder.locationId && userLocationIds.includes(targetOrder.locationId)) ||
-           (targetOrder.requestingStoreId && userLocationIds.includes(targetOrder.requestingStoreId)))
-        );
-
-      if (isAllowed) {
+      if (checkCanViewOrder(targetOrder)) {
         setInspectedWorkOrder(targetOrder);
         setActiveTab('workorders');
         addToast('info', `Đang mở công việc: ${targetOrder.code}`);
       } else {
-        addToast('error', 'Bạn không có quyền xem công việc này');
+        addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
       }
-
-      sessionStorage.removeItem('pendingWorkOrderParam');
-      sessionStorage.removeItem('pendingOrderId');
-      setDeepLinkParam(null);
-      if (typeof window !== 'undefined' && window.history.replaceState) {
-        const cleanUrl = window.location.pathname;
-        window.history.replaceState({}, '', cleanUrl);
-      }
-    } else if (!isLoadingData && workOrders.length > 0) {
-      if (isRequester) {
-        addToast('error', 'Bạn không có quyền xem công việc này');
-      } else {
-        addToast('error', `Công việc với mã "${deepLinkParam}" không tồn tại hoặc đã bị xóa`);
-      }
-      sessionStorage.removeItem('pendingWorkOrderParam');
-      sessionStorage.removeItem('pendingOrderId');
-      setDeepLinkParam(null);
-      if (typeof window !== 'undefined' && window.history.replaceState) {
-        const cleanUrl = window.location.pathname;
-        window.history.replaceState({}, '', cleanUrl);
-      }
+      clearDeepLink();
+      return;
     }
+
+    // Fallback: thử đọc trực tiếp 1 lần theo ID tài liệu (bắt lỗi im lặng nếu Rules từ chối)
+    if (deepLinkCheckingRef.current === trimmedTarget) return;
+    deepLinkCheckingRef.current = trimmedTarget;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const snap = await getDoc(doc(db, 'workOrders', trimmedTarget));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const fetchedOrder = { id: snap.id, ...snap.data() } as WorkOrder;
+          if (checkCanViewOrder(fetchedOrder)) {
+            setInspectedWorkOrder(fetchedOrder);
+            setActiveTab('workorders');
+            addToast('info', `Đang mở công việc: ${fetchedOrder.code}`);
+          } else {
+            addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+          }
+        } else {
+          addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+        }
+      } catch {
+        if (!cancelled) {
+          addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+        }
+      } finally {
+        if (!cancelled) {
+          clearDeepLink();
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
+    authLoading,
+    deepLinkInvalid,
     deepLinkParam,
     workOrders,
     isLoadingData,
@@ -285,7 +369,7 @@ function MainApp() {
     isAdmin,
     isTechnician,
     isViewer,
-    isRequester,
+    userLocationIds,
   ]);
 
   // Realtime Listeners for Firestore collections
@@ -740,6 +824,71 @@ function MainApp() {
       .catch((err) => console.error('Auto maintenance error:', err));
   }, [currentUser?.uid, maintenancePlans.length, hasCheckedAutoMaintenance]);
 
+  // Subscribe cấu hình đồng bộ KT-CSVC (CHỈ ADMIN)
+  useEffect(() => {
+    if (!currentUser || !userProfile || !isAdmin || userProfile.role !== 'admin' || isPendingApproval) {
+      setAdminKtSummaryConfig(null);
+      setHasLoadedKtSummaryConfig(false);
+      return;
+    }
+
+    const unsub = subscribeAdminKtSummaryConfig(
+      (cfg) => {
+        setAdminKtSummaryConfig(cfg);
+        setHasLoadedKtSummaryConfig(true);
+      },
+      (err) => {
+        console.warn('Không đọc được cấu hình adminOnly/ktSummary (có thể chưa cập nhật Rules):', err);
+        setHasLoadedKtSummaryConfig(true);
+      }
+    );
+
+    return () => unsub();
+  }, [currentUser?.uid, userProfile?.role, isAdmin, isPendingApproval]);
+
+  // Tự động cập nhật tài liệu tổng hợp sang web KT-CSVC (CHỈ ADMIN, tối đa 1 lần / 10 phút, chỉ ghi khi hash khác)
+  useEffect(() => {
+    if (
+      !currentUser ||
+      !userProfile ||
+      !isAdmin ||
+      userProfile.role !== 'admin' ||
+      isPendingApproval ||
+      isLoadingData ||
+      isDbLocked ||
+      !hasLoadedKtSummaryConfig ||
+      !adminKtSummaryConfig?.summaryDocId
+    ) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      syncKtSummaryIfNeeded({
+        isAdmin: true,
+        config: adminKtSummaryConfig,
+        workOrders,
+        locations,
+        maintenancePlans,
+        users,
+      });
+    }, 2500);
+
+    return () => clearTimeout(timer);
+  }, [
+    currentUser?.uid,
+    userProfile?.role,
+    isAdmin,
+    isPendingApproval,
+    isLoadingData,
+    isDbLocked,
+    hasLoadedKtSummaryConfig,
+    adminKtSummaryConfig,
+    workOrders,
+    locations,
+    maintenancePlans,
+    users,
+  ]);
+
   // Navigation guard against unauthorized tab access
   useEffect(() => {
     if (!currentUser) return;
@@ -1061,9 +1210,11 @@ function MainApp() {
             (userProfile?.role === 'technician' || (isAdmin && adminViewAsTech)) ? (
               <TechnicianMaintenanceView
                 workOrders={workOrders}
+                plans={maintenancePlans}
                 ppmTemplates={ppmTemplates}
                 equipmentList={equipmentList}
                 locations={locations}
+                technicians={technicians}
                 initialSubTab={maintenanceInitialSubTab}
                 onSelectWorkOrder={(wo, readOnly) => {
                   setInspectedWorkOrderReadOnly(Boolean(readOnly));
@@ -1080,6 +1231,7 @@ function MainApp() {
                 electricalAssets={electricalAssets}
                 technicians={technicians}
                 workOrders={workOrders}
+                onSelectWorkOrder={(wo) => setInspectedWorkOrder(wo)}
                 onSuccessToast={(msg) => addToast('success', msg)}
                 onError={(msg) => addToast('error', msg)}
                 onRefreshAll={() => addToast('info', 'Đã cập nhật lịch bảo dưỡng')}
@@ -1200,6 +1352,11 @@ function MainApp() {
 
           {activeTab === 'settings' && (
             <SettingsView
+              workOrders={workOrders}
+              locations={locations}
+              maintenancePlans={maintenancePlans}
+              users={users}
+              ktSummaryConfig={adminKtSummaryConfig}
               onSuccessToast={(msg) => addToast('success', msg)}
               onError={(msg) => addToast('error', msg)}
               onRefreshAll={() => addToast('info', 'Đã làm mới dữ liệu')}
@@ -1284,7 +1441,7 @@ function MainApp() {
       {/* Work Order Detail Modal from Dashboard, Equipment View, or Direct */}
       {inspectedWorkOrder && (
         <WorkOrderDetailModal
-          workOrder={inspectedWorkOrder}
+          workOrder={workOrders.find((w) => w.id === inspectedWorkOrder.id) || inspectedWorkOrder}
           readOnly={inspectedWorkOrderReadOnly}
           locations={locations}
           equipmentList={equipmentList}

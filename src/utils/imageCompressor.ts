@@ -155,3 +155,276 @@ export async function compressImage(file: File | Blob): Promise<CompressionResul
     height: targetHeight,
   };
 }
+
+export interface ChecklistImageProcessResult {
+  mainBlob: Blob;
+  mainSizeBytes: number;
+  width: number;
+  height: number;
+  thumbDataUrl: string;
+  thumbSizeBytes: number;
+}
+
+/**
+ * Đọc EXIF Orientation tag (1..8) từ 64KB đầu của file JPEG (fallback cho trình duyệt không tự xoay ảnh)
+ */
+async function readJpegExifOrientation(file: Blob): Promise<number> {
+  try {
+    const headerSlice = file.slice(0, 65536);
+    const buffer = await headerSlice.arrayBuffer();
+    const view = new DataView(buffer);
+    if (view.byteLength < 12 || view.getUint16(0, false) !== 0xffd8) {
+      return 1;
+    }
+    let offset = 2;
+    const length = view.byteLength;
+    while (offset + 4 < length) {
+      const marker = view.getUint16(offset, false);
+      offset += 2;
+      if (marker === 0xffe1) {
+        if (offset + 8 >= length) return 1;
+        if (view.getUint32(offset + 2, false) !== 0x45786966) {
+          return 1;
+        }
+        const tiffStart = offset + 8;
+        if (tiffStart + 8 >= length) return 1;
+        const little = view.getUint16(tiffStart, false) === 0x4949;
+        const firstIfdOffset = view.getUint32(tiffStart + 4, little);
+        const dirStart = tiffStart + firstIfdOffset;
+        if (dirStart + 2 >= length) return 1;
+        const entries = view.getUint16(dirStart, little);
+        for (let i = 0; i < entries; i++) {
+          const entryOffset = dirStart + 2 + i * 12;
+          if (entryOffset + 12 > length) break;
+          if (view.getUint16(entryOffset, little) === 0x0112) {
+            return view.getUint16(entryOffset + 8, little) || 1;
+          }
+        }
+        return 1;
+      } else if ((marker & 0xff00) !== 0xff00) {
+        break;
+      } else {
+        const segLen = view.getUint16(offset, false);
+        if (segLen < 2) break;
+        offset += segLen;
+      }
+    }
+  } catch {
+    // Ignore malformed EXIF headers
+  }
+  return 1;
+}
+
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Không thể xuất ảnh JPEG từ trình duyệt.'));
+      },
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+function drawWithExifOrientation(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLImageElement,
+  naturalWidth: number,
+  naturalHeight: number,
+  targetWidth: number,
+  targetHeight: number,
+  orientation: number
+) {
+  ctx.save();
+  switch (orientation) {
+    case 2:
+      ctx.translate(targetWidth, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetWidth, targetHeight);
+      break;
+    case 3:
+      ctx.translate(targetWidth, targetHeight);
+      ctx.rotate(Math.PI);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetWidth, targetHeight);
+      break;
+    case 4:
+      ctx.translate(0, targetHeight);
+      ctx.scale(1, -1);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetWidth, targetHeight);
+      break;
+    case 5:
+      ctx.rotate(0.5 * Math.PI);
+      ctx.scale(1, -1);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetHeight, targetWidth);
+      break;
+    case 6:
+      ctx.rotate(0.5 * Math.PI);
+      ctx.translate(0, -targetWidth);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetHeight, targetWidth);
+      break;
+    case 7:
+      ctx.rotate(0.5 * Math.PI);
+      ctx.translate(targetHeight, -targetWidth);
+      ctx.scale(-1, 1);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetHeight, targetWidth);
+      break;
+    case 8:
+      ctx.rotate(-0.5 * Math.PI);
+      ctx.translate(-targetHeight, 0);
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetHeight, targetWidth);
+      break;
+    default:
+      ctx.drawImage(source, 0, 0, naturalWidth, naturalHeight, 0, 0, targetWidth, targetHeight);
+      break;
+  }
+  ctx.restore();
+}
+
+/**
+ * Xử lý ảnh checklist ngay trên trình duyệt:
+ * - Tự xoay đúng chiều EXIF (ảnh iPhone không bị ngang/ngược)
+ * - Resize ảnh chính cạnh dài <= 1600px, JPEG quality 0.8 (~dưới 300KB)
+ * - Tạo ảnh thu nhỏ chiều rộng tối đa 240px, JPEG quality 0.6 (~10KB)
+ */
+export async function processChecklistImage(file: File | Blob): Promise<ChecklistImageProcessResult> {
+  if ('size' in file && file.size > 30 * 1024 * 1024) {
+    throw new Error('Dung lượng tệp ảnh gốc quá lớn (>30MB). Vui lòng chọn ảnh nhỏ hơn.');
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  let fallbackImg: HTMLImageElement | null = null;
+  let naturalWidth = 0;
+  let naturalHeight = 0;
+  let manualExifOrientation = 1;
+
+  if (typeof window !== 'undefined' && 'createImageBitmap' in window) {
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      naturalWidth = bitmap.width;
+      naturalHeight = bitmap.height;
+    } catch (bitmapErr) {
+      console.warn('processChecklistImage createImageBitmap failed, using fallback:', bitmapErr);
+      bitmap = null;
+    }
+  }
+
+  if (!bitmap) {
+    const rawOrientation = await readJpegExifOrientation(file);
+    const browserAutoOrientsImg =
+      typeof window !== 'undefined' &&
+      typeof window.CSS !== 'undefined' &&
+      typeof window.CSS.supports === 'function' &&
+      window.CSS.supports('image-orientation', 'from-image');
+    manualExifOrientation = browserAutoOrientsImg ? 1 : rawOrientation;
+
+    fallbackImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh. Vui lòng kiểm tra quyền truy cập ảnh.'));
+      reader.onload = (e) => {
+        const img = new Image();
+        img.onerror = () =>
+          reject(
+            new Error(
+              'Định dạng ảnh chưa được trình duyệt hỗ trợ (ví dụ HEIC chưa giải mã). Vui lòng chụp bằng Camera hoặc chọn ảnh JPG/PNG.'
+            )
+          );
+        img.onload = () => resolve(img);
+        img.src = e.target?.result as string;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    const rawW = fallbackImg.naturalWidth || fallbackImg.width;
+    const rawH = fallbackImg.naturalHeight || fallbackImg.height;
+    const swapsAxes = manualExifOrientation >= 5 && manualExifOrientation <= 8;
+    naturalWidth = swapsAxes ? rawH : rawW;
+    naturalHeight = swapsAxes ? rawW : rawH;
+  }
+
+  if (naturalWidth <= 0 || naturalHeight <= 0) {
+    if (bitmap) bitmap.close();
+    throw new Error('Không xác định được kích thước ảnh.');
+  }
+
+  // 1. Tính kích thước ảnh chính: cạnh dài <= 1600px
+  const MAX_LONG_EDGE = 1600;
+  let targetWidth = naturalWidth;
+  let targetHeight = naturalHeight;
+  if (targetWidth > MAX_LONG_EDGE || targetHeight > MAX_LONG_EDGE) {
+    if (targetWidth >= targetHeight) {
+      targetHeight = Math.max(1, Math.round((targetHeight * MAX_LONG_EDGE) / targetWidth));
+      targetWidth = MAX_LONG_EDGE;
+    } else {
+      targetWidth = Math.max(1, Math.round((targetWidth * MAX_LONG_EDGE) / targetHeight));
+      targetHeight = MAX_LONG_EDGE;
+    }
+  }
+
+  const mainCanvas = document.createElement('canvas');
+  mainCanvas.width = targetWidth;
+  mainCanvas.height = targetHeight;
+  const mainCtx = mainCanvas.getContext('2d');
+  if (!mainCtx) {
+    if (bitmap) bitmap.close();
+    throw new Error('Không thể khởi tạo Canvas 2D để xử lý ảnh.');
+  }
+
+  mainCtx.imageSmoothingEnabled = true;
+  mainCtx.imageSmoothingQuality = 'high';
+
+  if (bitmap) {
+    mainCtx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+    try {
+      bitmap.close();
+    } catch {
+      // Ignore
+    }
+  } else if (fallbackImg) {
+    const rawW = fallbackImg.naturalWidth || fallbackImg.width;
+    const rawH = fallbackImg.naturalHeight || fallbackImg.height;
+    drawWithExifOrientation(mainCtx, fallbackImg, rawW, rawH, targetWidth, targetHeight, manualExifOrientation);
+  }
+
+  // 2. Tạo ảnh chính JPEG chất lượng 0.8 (hạ nhẹ nếu ảnh quá nhiễu vượt 380KB để giữ nhẹ ~<300KB)
+  let mainBlob = await canvasToJpegBlob(mainCanvas, 0.8);
+  const SOFT_TARGET_BYTES = 350 * 1024;
+  if (mainBlob.size > SOFT_TARGET_BYTES) {
+    const step1 = await canvasToJpegBlob(mainCanvas, 0.72);
+    if (step1.size < mainBlob.size) mainBlob = step1;
+  }
+  if (mainBlob.size > 480 * 1024) {
+    const step2 = await canvasToJpegBlob(mainCanvas, 0.64);
+    if (step2.size < mainBlob.size) mainBlob = step2;
+  }
+
+  // 3. Tạo ảnh thu nhỏ chiều rộng tối đa 240px, JPEG quality 0.6 (~10KB)
+  const MAX_THUMB_WIDTH = 240;
+  const thumbWidth = Math.min(MAX_THUMB_WIDTH, targetWidth);
+  const thumbHeight = Math.max(1, Math.round((targetHeight * thumbWidth) / targetWidth));
+
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = thumbWidth;
+  thumbCanvas.height = thumbHeight;
+  const thumbCtx = thumbCanvas.getContext('2d');
+  if (!thumbCtx) {
+    throw new Error('Không thể tạo ảnh thu nhỏ.');
+  }
+  thumbCtx.imageSmoothingEnabled = true;
+  thumbCtx.imageSmoothingQuality = 'high';
+  thumbCtx.drawImage(mainCanvas, 0, 0, thumbWidth, thumbHeight);
+
+  const thumbDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.6);
+  const base64Part = thumbDataUrl.split(',')[1] || '';
+  const thumbSizeBytes = Math.round((base64Part.length * 3) / 4);
+
+  return {
+    mainBlob,
+    mainSizeBytes: mainBlob.size,
+    width: targetWidth,
+    height: targetHeight,
+    thumbDataUrl,
+    thumbSizeBytes,
+  };
+}

@@ -35,6 +35,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../services/firebase';
 import { formatDate } from '../../utils/formatters';
+import { isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 
 interface ZaloShareModalProps {
   isOpen: boolean;
@@ -175,7 +176,7 @@ ${fallbackInstruction}`;
     }
 
     if (type === 'remind') {
-      const isOverdue = workOrder.dueDate && new Date(workOrder.dueDate).getTime() < Date.now();
+      const isOverdue = isWorkOrderOverdue(workOrder);
       const statusReason = workOrder.acknowledged === false
         ? 'Chưa nhận việc'
         : isOverdue

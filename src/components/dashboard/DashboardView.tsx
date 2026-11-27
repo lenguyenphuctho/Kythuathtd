@@ -38,7 +38,11 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge } from '../common/Badge';
 import { formatDateOnly, formatCurrency } from '../../utils/formatters';
-import { getMaintenanceDueStatus } from '../../utils/maintenanceUtils';
+import {
+  getPlanExecutionStatus,
+  getTodayHoChiMinh,
+  isWorkOrderOverdue,
+} from '../../utils/maintenanceUtils';
 
 interface DashboardViewProps {
   workOrders: WorkOrder[];
@@ -97,14 +101,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
   }, [workOrders, userProfile]);
 
-  // Overdue calculation
+  // Overdue calculation (theo ngày Asia/Ho_Chi_Minh, loại trừ Chờ duyệt & Hoàn thành/Đã đóng)
   const now = Date.now();
-  const overdueOrders = workOrders.filter(
-    (w) =>
-      w.dueDate &&
-      !isWorkOrderCompleted(w) &&
-      new Date(w.dueDate).getTime() < now
-  );
+  const todayHcm = getTodayHoChiMinh();
+  const overdueOrders = workOrders.filter((w) => isWorkOrderOverdue(w, todayHcm));
 
   // Urgent tasks
   const urgentOrders = workOrders.filter(
@@ -119,13 +119,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [workOrders]);
 
   const requesterOverdue = useMemo(() => {
-    const nowMs = Date.now();
-    return requesterIncomplete.filter((w) => {
-      if (!w.dueDate) return false;
-      const d = new Date(w.dueDate).getTime();
-      return !isNaN(d) && d < nowMs;
-    });
-  }, [requesterIncomplete]);
+    return requesterIncomplete.filter((w) => isWorkOrderOverdue(w, todayHcm));
+  }, [requesterIncomplete, todayHcm]);
 
   const requesterRecentOrders = useMemo(() => {
     return [...workOrders]
@@ -276,18 +271,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Math.round(((thisMonthCost - lastMonthCost) / lastMonthCost) * 100);
   }, [thisMonthCost, lastMonthCost]);
 
-  // Số việc bảo dưỡng quá hạn / sắp đến hạn
+  // Số việc bảo dưỡng quá hạn / sắp đến hạn (tính theo hạn hoàn thành công việc & loại trừ Chờ duyệt)
   const maintenanceOverdueCount = useMemo(() => {
     return maintenancePlans.filter(
-      (p) => p.active && getMaintenanceDueStatus(p.nextDue).status === 'overdue'
+      (p) => p.active && getPlanExecutionStatus(p, workOrders, todayHcm).status === 'overdue'
     ).length;
-  }, [maintenancePlans]);
+  }, [maintenancePlans, workOrders, todayHcm]);
 
   const maintenanceDueSoonCount = useMemo(() => {
     return maintenancePlans.filter(
-      (p) => p.active && getMaintenanceDueStatus(p.nextDue).status === 'due_soon'
+      (p) => p.active && getPlanExecutionStatus(p, workOrders, todayHcm).status === 'due_soon'
     ).length;
-  }, [maintenancePlans]);
+  }, [maintenancePlans, workOrders, todayHcm]);
 
   // Số thiết bị đang hỏng hoặc bảo dưỡng
   const brokenOrMaintenanceEqCount = useMemo(() => {
@@ -352,12 +347,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const myInProgress = myWorkOrders.filter((w) => w.status === 'Đang xử lý');
   const myDone = myWorkOrders.filter((w) => isWorkOrderCompleted(w));
-  const myOverdue = myWorkOrders.filter(
-    (w) =>
-      w.dueDate &&
-      !isWorkOrderCompleted(w) &&
-      new Date(w.dueDate).getTime() < now
-  );
+  const myOverdue = myWorkOrders.filter((w) => isWorkOrderOverdue(w, todayHcm));
   const unassignedAll = workOrders.filter(
     (w) => !w.assigneeId && !isWorkOrderCompleted(w)
   );
@@ -863,10 +853,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ) : (
                   <div className="space-y-2">
                     {requesterRecentOrders.map((wo) => {
-                      const isOverdue =
-                        wo.dueDate &&
-                        !isWorkOrderCompleted(wo) &&
-                        new Date(wo.dueDate).getTime() < Date.now();
+                      const isOverdue = isWorkOrderOverdue(wo, todayHcm);
 
                       return (
                         <div

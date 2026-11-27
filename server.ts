@@ -2,7 +2,18 @@ import express, { Request, Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import * as webpushModule from 'web-push';
 import path from 'path';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
+import {
+  initializeApp as initializeAdminApp,
+  applicationDefault,
+  getApps as getAdminApps,
+  App as AdminApp,
+} from 'firebase-admin/app';
+import {
+  getFirestore as getAdminFirestore,
+  Firestore as AdminFirestore,
+} from 'firebase-admin/firestore';
 
 const webpush: any = (webpushModule as any).default || webpushModule;
 
@@ -1971,6 +1982,1140 @@ app.post('/api/drive/finalize', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.warn('[Drive Finalize] Error:', err?.message || String(err));
     res.status(500).json({ error: err?.message || 'Lỗi hoàn tất lưu video.' });
+  }
+});
+
+// -------------------------------------------------------------
+// 7B. CHECKLIST ITEM PHOTOS (BEFORE/AFTER -> GOOGLE DRIVE + THUMB IN FIRESTORE)
+// -------------------------------------------------------------
+
+const MAX_CHECKLIST_PHOTOS_PER_PHASE = 2;
+const MAX_CHECKLIST_PHOTO_BYTES = 2 * 1024 * 1024; // 2MB
+const MAX_CHECKLIST_THUMB_CHARS = 80_000;
+const CHECKLIST_LOCKED_STATUSES = new Set(['Chờ duyệt', 'Hoàn thành', 'Đã đóng']);
+
+function isChecklistOrderLockedServer(workOrder: any): boolean {
+  return Boolean(workOrder && CHECKLIST_LOCKED_STATUSES.has(workOrder.status));
+}
+
+function isWorkOrderAssignedServer(workOrder: any, uid: string): boolean {
+  if (!workOrder || !uid) return false;
+  if (workOrder.assigneeType === 'team') return true;
+  if (Array.isArray(workOrder.assigneeIds) && workOrder.assigneeIds.includes(uid)) return true;
+  if (workOrder.assigneeId === uid) return true;
+  return false;
+}
+
+function sanitizeDriveFolderSegment(raw: string, fallback = 'Khac'): string {
+  const cleaned = String(raw || '')
+    .replace(/[/\\?%*:|"<>]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  return cleaned || fallback;
+}
+
+async function verifyAuthorizedReadCaller(
+  decoded: DecodedToken,
+  idToken: string
+): Promise<{ approved: boolean; role: string; errorStatus?: number; errorMessage?: string }> {
+  if (!decoded.email || decoded.email_verified !== true) {
+    return {
+      approved: false,
+      role: 'unknown',
+      errorStatus: 403,
+      errorMessage: 'Tài khoản chưa xác minh email.',
+    };
+  }
+
+  const callerEmail = decoded.email.toLowerCase().trim();
+  const isRootAdmin = callerEmail === ROOT_ADMIN_EMAIL.toLowerCase();
+  let role = isRootAdmin ? 'admin' : '';
+  let active = isRootAdmin;
+
+  if (!isRootAdmin) {
+    try {
+      const allowRes = await fetch(`${FIRESTORE_BASE}/allowedUsers/${encodeURIComponent(callerEmail)}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!allowRes.ok) {
+        return {
+          approved: false,
+          role: 'unknown',
+          errorStatus: 403,
+          errorMessage: 'Tài khoản chưa được cấp quyền truy cập hệ thống.',
+        };
+      }
+      const allowDoc = parseFirestoreDoc(await allowRes.json());
+      if (!allowDoc || allowDoc.active !== true) {
+        return {
+          approved: false,
+          role: allowDoc?.role || 'unknown',
+          errorStatus: 403,
+          errorMessage: 'Tài khoản hiện đang bị khóa hoặc chưa được duyệt.',
+        };
+      }
+      role = allowDoc.role || '';
+      active = true;
+    } catch {
+      return {
+        approved: false,
+        role: 'unknown',
+        errorStatus: 500,
+        errorMessage: 'Không thể kiểm tra quyền tài khoản.',
+      };
+    }
+  }
+
+  try {
+    const userRes = await fetch(`${FIRESTORE_BASE}/users/${encodeURIComponent(decoded.uid)}`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (userRes.ok) {
+      const userDoc = parseFirestoreDoc(await userRes.json());
+      if (userDoc?.disabled === true && !isRootAdmin) {
+        return {
+          approved: false,
+          role,
+          errorStatus: 403,
+          errorMessage: 'Tài khoản đã bị vô hiệu hóa.',
+        };
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  if (!active) {
+    return {
+      approved: false,
+      role,
+      errorStatus: 403,
+      errorMessage: 'Tài khoản chưa được duyệt.',
+    };
+  }
+
+  return { approved: true, role };
+}
+
+async function fetchWorkOrderPhotosServer(workOrderId: string, idToken: string): Promise<QueryResult> {
+  return runStructuredQuery(
+    {
+      from: [{ collectionId: 'workOrderPhotos' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'workOrderId' },
+          op: 'EQUAL',
+          value: { stringValue: workOrderId },
+        },
+      },
+    },
+    idToken
+  );
+}
+
+async function fetchSinglePhotoServer(photoId: string, idToken: string): Promise<any | null> {
+  const res = await fetch(`${FIRESTORE_BASE}/workOrderPhotos/${encodeURIComponent(photoId)}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (!res.ok) return null;
+  return parseFirestoreDoc(await res.json());
+}
+
+async function resolveWorkOrderLocationName(workOrder: any, idToken: string): Promise<string> {
+  if (workOrder?.locationId) {
+    try {
+      const locRes = await fetch(
+        `${FIRESTORE_BASE}/locations/${encodeURIComponent(String(workOrder.locationId))}`,
+        { headers: { Authorization: `Bearer ${idToken}` } }
+      );
+      if (locRes.ok) {
+        const locDoc = parseFirestoreDoc(await locRes.json());
+        if (locDoc?.name) return String(locDoc.name);
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  if (workOrder?.requestingStoreName) return String(workOrder.requestingStoreName);
+  return 'Chung';
+}
+
+async function ensureChecklistPhotoOrderFolder(
+  accessToken: string,
+  workOrder: any,
+  locationName: string
+): Promise<{ folderId: string; folderPath: string }> {
+  const createdDate = workOrder?.createdAt ? new Date(workOrder.createdAt) : new Date();
+  const refDate = isNaN(createdDate.getTime()) ? new Date() : createdDate;
+  const yearStr = String(refDate.getFullYear());
+  const monthStr = String(refDate.getMonth() + 1).padStart(2, '0');
+  const siteStr = sanitizeDriveFolderSegment(locationName, 'Chung');
+  const codeStr = sanitizeDriveFolderSegment(workOrder?.code || workOrder?.id || 'UNKNOWN', 'UNKNOWN');
+
+  const rootFolderId = await findOrCreateDriveFolder(accessToken, VIDEO_ROOT_FOLDER_NAME);
+  const checklistRootId = await findOrCreateDriveFolder(accessToken, 'Ảnh checklist', rootFolderId);
+  const siteFolderId = await findOrCreateDriveFolder(accessToken, siteStr, checklistRootId);
+  const yearFolderId = await findOrCreateDriveFolder(accessToken, yearStr, siteFolderId);
+  const monthFolderId = await findOrCreateDriveFolder(accessToken, monthStr, yearFolderId);
+  const orderFolderId = await findOrCreateDriveFolder(accessToken, codeStr, monthFolderId);
+
+  return {
+    folderId: orderFolderId,
+    folderPath: `${VIDEO_ROOT_FOLDER_NAME}/Ảnh checklist/${siteStr}/${yearStr}/${monthStr}/${codeStr}`,
+  };
+}
+
+async function listDriveFolderFileNames(accessToken: string, folderId: string): Promise<Set<string>> {
+  const q = `trashed = false and '${escapeDriveQueryValue(folderId)}' in parents`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(name)&pageSize=200`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) return new Set();
+  const json: any = await res.json().catch(() => ({}));
+  const names = new Set<string>();
+  if (Array.isArray(json?.files)) {
+    for (const f of json.files) {
+      if (f?.name) names.add(String(f.name));
+    }
+  }
+  return names;
+}
+
+async function uploadJpegBufferToDrive(
+  accessToken: string,
+  folderId: string,
+  fileName: string,
+  jpegBuffer: Buffer
+): Promise<{ id: string; name: string }> {
+  const boundary = `ktcsvc_photo_${crypto.randomBytes(12).toString('hex')}`;
+  const metadataPart = Buffer.from(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({
+      name: fileName,
+      parents: [folderId],
+      mimeType: 'image/jpeg',
+    })}\r\n--${boundary}\r\nContent-Type: image/jpeg\r\n\r\n`,
+    'utf8'
+  );
+  const closingPart = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+  const body = Buffer.concat([metadataPart, jpegBuffer, closingPart]);
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,mimeType',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+        'Content-Length': String(body.length),
+      },
+      body,
+    }
+  );
+
+  if (!res.ok) {
+    const errJson: any = await res.json().catch(() => ({}));
+    throw new Error(errJson?.error?.message || `Tải ảnh lên Google Drive thất bại (${res.status})`);
+  }
+
+  const uploaded: any = await res.json();
+  if (!uploaded?.id) {
+    throw new Error('Google Drive không trả về ID tệp ảnh.');
+  }
+  return { id: String(uploaded.id), name: String(uploaded.name || fileName) };
+}
+
+async function setDriveFileTrashed(
+  accessToken: string,
+  driveFileId: string,
+  trashed: boolean
+): Promise<{ ok: boolean; notFound?: boolean; error?: string }> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trashed }),
+    }
+  );
+
+  if (res.status === 404) {
+    return { ok: true, notFound: true };
+  }
+  if (!res.ok) {
+    const errJson: any = await res.json().catch(() => ({}));
+    return {
+      ok: false,
+      error: errJson?.error?.message || `Google Drive HTTP ${res.status}`,
+    };
+  }
+  return { ok: true };
+}
+
+app.post(
+  '/api/checklist-photos/upload',
+  express.raw({ type: 'application/octet-stream', limit: '3mb' }),
+  async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    const decoded = decodeAndValidateIdToken(authHeader);
+    if (!decoded) {
+      res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+      return;
+    }
+
+    const idToken = authHeader!.substring(7).trim();
+    const caller = await verifyApprovedDriveCaller(decoded, idToken);
+    if (!caller.approved) {
+      res.status(caller.errorStatus || 403).json({
+        error: caller.errorMessage || 'Không có quyền tải ảnh checklist.',
+      });
+      return;
+    }
+
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length < 16) {
+      res.status(400).json({ error: 'Dữ liệu ảnh gửi lên không hợp lệ.' });
+      return;
+    }
+
+    const metaLen = rawBody.readUInt32BE(0);
+    if (metaLen <= 0 || metaLen > 128 * 1024 || 4 + metaLen >= rawBody.length) {
+      res.status(400).json({ error: 'Định dạng gói dữ liệu ảnh không hợp lệ.' });
+      return;
+    }
+
+    let meta: any;
+    try {
+      meta = JSON.parse(rawBody.subarray(4, 4 + metaLen).toString('utf8'));
+    } catch {
+      res.status(400).json({ error: 'Không đọc được thông tin metadata của ảnh.' });
+      return;
+    }
+
+    const jpegBuffer = rawBody.subarray(4 + metaLen);
+    if (jpegBuffer.length === 0 || jpegBuffer.length > MAX_CHECKLIST_PHOTO_BYTES) {
+      res.status(400).json({ error: 'Dung lượng ảnh đã xử lý không hợp lệ (tối đa 2MB).' });
+      return;
+    }
+    if (jpegBuffer.length < 4 || jpegBuffer[0] !== 0xff || jpegBuffer[1] !== 0xd8 || jpegBuffer[2] !== 0xff) {
+      res.status(400).json({ error: 'Chỉ chấp nhận tệp ảnh JPEG hợp lệ.' });
+      return;
+    }
+
+    const { workOrderId, itemNo, phase: rawPhase, width, height, thumb } = meta || {};
+    if (!workOrderId || typeof workOrderId !== 'string') {
+      res.status(400).json({ error: 'Thiếu mã công việc (workOrderId).' });
+      return;
+    }
+    if (!itemNo || typeof itemNo !== 'string' || itemNo.trim().length === 0) {
+      res.status(400).json({ error: 'Thiếu mã hạng mục checklist (itemNo).' });
+      return;
+    }
+    const phase = parseVideoPhase(rawPhase);
+    if (!phase) {
+      res.status(400).json({ error: 'Nhóm ảnh (phase) phải là "before" hoặc "after".' });
+      return;
+    }
+
+    const numWidth = Math.round(Number(width));
+    const numHeight = Math.round(Number(height));
+    if (!Number.isFinite(numWidth) || numWidth <= 0 || numWidth > 4000 || !Number.isFinite(numHeight) || numHeight <= 0 || numHeight > 4000) {
+      res.status(400).json({ error: 'Kích thước ảnh (width/height) không hợp lệ.' });
+      return;
+    }
+    if (
+      typeof thumb !== 'string' ||
+      !thumb.startsWith('data:image/jpeg;base64,') ||
+      thumb.length > MAX_CHECKLIST_THUMB_CHARS
+    ) {
+      res.status(400).json({ error: 'Ảnh thu nhỏ (thumb) không hợp lệ hoặc vượt quá giới hạn.' });
+      return;
+    }
+
+    // Verify workOrder exists & is a checklist order & is unlocked & caller is Admin or assigned Tech
+    const workOrder = await fetchWorkOrder(workOrderId, idToken);
+    if (!workOrder) {
+      res.status(403).json({ error: 'Không tìm thấy công việc hoặc bạn không có quyền truy cập.' });
+      return;
+    }
+    if (!Array.isArray(workOrder.checklistSnapshot) || workOrder.checklistSnapshot.length === 0) {
+      res.status(400).json({ error: 'Công việc này không phải là phiếu checklist chuẩn hóa.' });
+      return;
+    }
+    if (isChecklistOrderLockedServer(workOrder)) {
+      res.status(403).json({
+        error: `Phiếu đang ở trạng thái "${workOrder.status}", chỉ xem ảnh, không thể tải thêm.`,
+      });
+      return;
+    }
+    if (!caller.isCallerAdmin && !(caller.role === 'technician' && isWorkOrderAssignedServer(workOrder, decoded.uid))) {
+      res.status(403).json({
+        error: 'Chỉ Quản trị viên hoặc Kỹ thuật viên được giao công việc mới được phép thêm ảnh checklist.',
+      });
+      return;
+    }
+
+    // Enforce max 2 photos per phase per itemNo
+    const existingRes = await fetchWorkOrderPhotosServer(workOrderId, idToken);
+    if (existingRes.error) {
+      res.status(existingRes.statusCode || 500).json({
+        error: `Không thể kiểm tra danh sách ảnh hiện có (${existingRes.error}).`,
+      });
+      return;
+    }
+
+    const cleanItemNo = itemNo.trim();
+    const sameSlotPhotos = existingRes.docs.filter(
+      (p: any) => p.kind === 'checklist' && p.itemNo === cleanItemNo && p.phase === phase
+    );
+    if (sameSlotPhotos.length >= MAX_CHECKLIST_PHOTOS_PER_PHASE) {
+      res.status(400).json({
+        error: `Mục #${cleanItemNo} (${phase === 'before' ? 'Trước' : 'Sau'}) đã đủ tối đa ${MAX_CHECKLIST_PHOTOS_PER_PHASE} ảnh.`,
+      });
+      return;
+    }
+
+    const tokenResult = await getAdminDriveAccessToken();
+    if (!tokenResult.accessToken) {
+      res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+      return;
+    }
+    const accessToken = tokenResult.accessToken;
+
+    let uploadedDriveId = '';
+    try {
+      const locationName = await resolveWorkOrderLocationName(workOrder, idToken);
+      const { folderId, folderPath } = await ensureChecklistPhotoOrderFolder(
+        accessToken,
+        workOrder,
+        locationName
+      );
+
+      const existingDriveNames = await listDriveFolderFileNames(accessToken, folderId);
+      const existingDbNames = new Set(
+        sameSlotPhotos.map((p: any) => String(p.fileName || '')).filter(Boolean)
+      );
+
+      const safeFileItemNo = cleanItemNo.replace(/[^a-zA-Z0-9_-]/g, '_') || '1';
+      const phaseToken = phase === 'before' ? 'truoc' : 'sau';
+      let seq = 1;
+      let targetFileName = `muc${safeFileItemNo}_${phaseToken}_${seq}.jpg`;
+      while (existingDriveNames.has(targetFileName) || existingDbNames.has(targetFileName)) {
+        seq++;
+        targetFileName = `muc${safeFileItemNo}_${phaseToken}_${seq}.jpg`;
+      }
+
+      const uploadedFile = await uploadJpegBufferToDrive(
+        accessToken,
+        folderId,
+        targetFileName,
+        jpegBuffer
+      );
+      uploadedDriveId = uploadedFile.id;
+
+      const uploadedAt = new Date().toISOString();
+      const firestorePayload = {
+        fields: {
+          workOrderId: { stringValue: workOrderId },
+          kind: { stringValue: 'checklist' },
+          itemNo: { stringValue: cleanItemNo },
+          phase: { stringValue: phase },
+          storage: { stringValue: 'drive' },
+          driveFileId: { stringValue: uploadedFile.id },
+          fileName: { stringValue: targetFileName },
+          thumb: { stringValue: thumb },
+          width: { integerValue: String(numWidth) },
+          height: { integerValue: String(numHeight) },
+          uploadedBy: { stringValue: decoded.uid },
+          uploadedByName: { stringValue: caller.displayName },
+          uploadedAt: { stringValue: uploadedAt },
+          takenBy: { stringValue: decoded.uid },
+          takenByName: { stringValue: caller.displayName },
+          takenAt: { stringValue: uploadedAt },
+        },
+      };
+
+      const writeRes = await fetch(`${FIRESTORE_BASE}/workOrderPhotos`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(firestorePayload),
+      });
+
+      const writeText = await writeRes.text();
+      let writeJson: any = {};
+      try {
+        writeJson = JSON.parse(writeText);
+      } catch {
+        // ignore
+      }
+
+      if (!writeRes.ok) {
+        await setDriveFileTrashed(accessToken, uploadedFile.id, true).catch(() => {});
+        const fsErr = writeJson?.error?.message || writeText.slice(0, 180);
+        res.status(writeRes.status === 403 ? 403 : 500).json({
+          error: `Lưu metadata ảnh vào Firestore thất bại (${writeRes.status}): ${fsErr}`,
+        });
+        return;
+      }
+
+      const savedDoc = parseFirestoreDoc(writeJson);
+      console.log(
+        `[Drive Checklist Photo] ${workOrder.code || workOrderId} | ${targetFileName} (${Math.round(
+          jpegBuffer.length / 1024
+        )}KB) -> ${folderPath} bởi ${caller.displayName}`
+      );
+
+      res.json({
+        photo: savedDoc,
+        folderPath,
+      });
+    } catch (err: any) {
+      if (uploadedDriveId) {
+        await setDriveFileTrashed(accessToken, uploadedDriveId, true).catch(() => {});
+      }
+      console.warn('[Drive Checklist Photo] Upload error:', err?.message || String(err));
+      res.status(502).json({ error: err?.message || 'Lỗi tải ảnh checklist lên Google Drive.' });
+    }
+  }
+);
+
+app.get('/api/checklist-photos/file/:driveFileId', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const caller = await verifyAuthorizedReadCaller(decoded, idToken);
+  if (!caller.approved) {
+    res.status(caller.errorStatus || 403).json({ error: caller.errorMessage || 'Không có quyền xem ảnh.' });
+    return;
+  }
+
+  const driveFileId = String(req.params.driveFileId || '').trim();
+  const workOrderId = String(req.query.workOrderId || '').trim();
+  if (!driveFileId || !workOrderId) {
+    res.status(400).json({ error: 'Thiếu driveFileId hoặc workOrderId.' });
+    return;
+  }
+
+  // Verify caller can read this work order and that driveFileId belongs to it
+  const workOrder = await fetchWorkOrder(workOrderId, idToken);
+  if (!workOrder) {
+    res.status(403).json({ error: 'Bạn không có quyền xem ảnh của công việc này.' });
+    return;
+  }
+
+  const photosRes = await fetchWorkOrderPhotosServer(workOrderId, idToken);
+  if (photosRes.error) {
+    res.status(photosRes.statusCode || 500).json({ error: `Không thể xác minh ảnh (${photosRes.error}).` });
+    return;
+  }
+
+  const matchedPhoto = photosRes.docs.find(
+    (p: any) => p.storage === 'drive' && p.driveFileId === driveFileId
+  );
+  if (!matchedPhoto) {
+    res.status(404).json({ error: 'Không tìm thấy ảnh thuộc công việc này.' });
+    return;
+  }
+
+  const tokenResult = await getAdminDriveAccessToken();
+  if (!tokenResult.accessToken) {
+    res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+    return;
+  }
+
+  try {
+    const driveRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
+      {
+        headers: { Authorization: `Bearer ${tokenResult.accessToken}` },
+      }
+    );
+
+    if (!driveRes.ok) {
+      res.status(driveRes.status === 404 ? 404 : 502).json({
+        error:
+          driveRes.status === 404
+            ? 'Ảnh gốc không còn tồn tại trên Google Drive.'
+            : `Không thể tải ảnh gốc từ Google Drive (HTTP ${driveRes.status}).`,
+      });
+      return;
+    }
+
+    const contentType = driveRes.headers.get('content-type') || 'image/jpeg';
+    const arrayBuffer = await driveRes.arrayBuffer();
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(Buffer.from(arrayBuffer));
+  } catch (err: any) {
+    console.warn('[Drive Checklist Photo] Proxy error:', err?.message || String(err));
+    res.status(502).json({ error: 'Lỗi tải ảnh gốc từ Google Drive.' });
+  }
+});
+
+app.delete('/api/checklist-photos/:photoId', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const caller = await verifyApprovedDriveCaller(decoded, idToken);
+  if (!caller.approved) {
+    res.status(caller.errorStatus || 403).json({ error: caller.errorMessage || 'Không có quyền xóa ảnh.' });
+    return;
+  }
+
+  const photoId = String(req.params.photoId || '').trim();
+  const workOrderId = String(req.query.workOrderId || req.body?.workOrderId || '').trim();
+  if (!photoId || !workOrderId) {
+    res.status(400).json({ error: 'Thiếu photoId hoặc workOrderId.' });
+    return;
+  }
+
+  const workOrder = await fetchWorkOrder(workOrderId, idToken);
+  if (!workOrder) {
+    res.status(403).json({ error: 'Không tìm thấy công việc hoặc bạn không có quyền truy cập.' });
+    return;
+  }
+  if (isChecklistOrderLockedServer(workOrder)) {
+    res.status(403).json({
+      error: `Phiếu đang ở trạng thái "${workOrder.status}", chỉ xem ảnh, không thể xóa.`,
+    });
+    return;
+  }
+  if (!caller.isCallerAdmin && !(caller.role === 'technician' && isWorkOrderAssignedServer(workOrder, decoded.uid))) {
+    res.status(403).json({
+      error: 'Chỉ Quản trị viên hoặc Kỹ thuật viên được giao công việc mới được phép xóa ảnh.',
+    });
+    return;
+  }
+
+  const photoDoc = await fetchSinglePhotoServer(photoId, idToken);
+  if (!photoDoc || photoDoc.workOrderId !== workOrderId) {
+    res.status(404).json({ error: 'Không tìm thấy bản ghi ảnh trong công việc này.' });
+    return;
+  }
+
+  if (!caller.isCallerAdmin && photoDoc.takenBy !== decoded.uid && photoDoc.uploadedBy !== decoded.uid) {
+    res.status(403).json({
+      error: 'Chỉ Quản trị viên hoặc người đã tải ảnh này mới có quyền xóa.',
+    });
+    return;
+  }
+
+  let accessToken = '';
+  const hasDriveFile = photoDoc.storage === 'drive' && Boolean(photoDoc.driveFileId);
+  let trashedDriveId = '';
+
+  if (hasDriveFile) {
+    const tokenResult = await getAdminDriveAccessToken();
+    if (!tokenResult.accessToken) {
+      res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+      return;
+    }
+    accessToken = tokenResult.accessToken;
+
+    const trashRes = await setDriveFileTrashed(accessToken, String(photoDoc.driveFileId), true);
+    if (!trashRes.ok) {
+      res.status(502).json({
+        error: `Không thể chuyển ảnh vào thùng rác Google Drive (${trashRes.error}).`,
+      });
+      return;
+    }
+    if (!trashRes.notFound) {
+      trashedDriveId = String(photoDoc.driveFileId);
+    }
+  }
+
+  const fsDeleteRes = await fetch(`${FIRESTORE_BASE}/workOrderPhotos/${encodeURIComponent(photoId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+
+  if (!fsDeleteRes.ok) {
+    if (trashedDriveId && accessToken) {
+      await setDriveFileTrashed(accessToken, trashedDriveId, false).catch(() => {});
+    }
+    const errText = await fsDeleteRes.text().catch(() => '');
+    res.status(fsDeleteRes.status === 403 ? 403 : 500).json({
+      error: `Xóa dữ liệu ảnh trong Firestore thất bại (${fsDeleteRes.status}): ${errText.slice(0, 150)}`,
+    });
+    return;
+  }
+
+  res.json({ success: true });
+});
+
+// -------------------------------------------------------------
+// 8. DIAGNOSTIC: SERVER FIRESTORE ACCESS VIA ADC (ADMIN ONLY)
+// -------------------------------------------------------------
+function sanitizeDiagError(err: any): string {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err?.message || err?.code || String(err || 'Lỗi không xác định');
+  return String(raw)
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[PRIVATE_KEY_REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+async function verifyDiagAdminCaller(
+  decoded: DecodedToken,
+  idToken: string
+): Promise<{ isAdmin: boolean; status?: number; error?: string }> {
+  if (!decoded.email || decoded.email_verified !== true) {
+    return {
+      isAdmin: false,
+      status: 403,
+      error: 'Chỉ Quản trị viên (email đã xác minh) mới có quyền kiểm tra chẩn đoán máy chủ.',
+    };
+  }
+
+  const callerEmail = decoded.email.toLowerCase().trim();
+  const isRootAdmin = callerEmail === ROOT_ADMIN_EMAIL.toLowerCase();
+  if (isRootAdmin) {
+    return { isAdmin: true };
+  }
+
+  try {
+    const allowRes = await fetch(
+      `${FIRESTORE_BASE}/allowedUsers/${encodeURIComponent(callerEmail)}`,
+      { headers: { Authorization: `Bearer ${idToken}` } }
+    );
+    if (!allowRes.ok) {
+      return {
+        isAdmin: false,
+        status: 403,
+        error: 'Chỉ Quản trị viên mới được phép thực hiện kiểm tra này.',
+      };
+    }
+    const allowDoc = parseFirestoreDoc(await allowRes.json());
+    if (!allowDoc || allowDoc.active !== true || allowDoc.role !== 'admin') {
+      return {
+        isAdmin: false,
+        status: 403,
+        error: 'Tài khoản không có quyền Quản trị viên đang hoạt động.',
+      };
+    }
+  } catch {
+    return {
+      isAdmin: false,
+      status: 403,
+      error: 'Không thể xác minh quyền Quản trị viên.',
+    };
+  }
+
+  return { isAdmin: true };
+}
+
+interface DiagStepResult {
+  step: 'a' | 'b' | 'c' | 'd';
+  title: string;
+  status: 'success' | 'error' | 'info';
+  message: string;
+  details?: Record<string, any>;
+}
+
+app.post('/api/diag/server-firestore', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const adminCheck = await verifyDiagAdminCaller(decoded, idToken);
+  if (!adminCheck.isAdmin) {
+    res.status(adminCheck.status || 403).json({ error: adminCheck.error || 'Không có quyền truy cập.' });
+    return;
+  }
+
+  const steps: DiagStepResult[] = [];
+  let adminDb: AdminFirestore | null = null;
+  let stepAOk = false;
+  let stepBOk = false;
+  let stepCOk = false;
+
+  // Bước a: Khởi tạo Firebase Admin SDK với ADC (không khóa thủ công) + đúng database ID có tên
+  const DIAG_APP_NAME = 'diag-server-firestore';
+  try {
+    const existingApp: AdminApp | undefined = getAdminApps().find(
+      (a) => a.name === DIAG_APP_NAME
+    );
+    const adminApp =
+      existingApp ||
+      initializeAdminApp(
+        {
+          credential: applicationDefault(),
+          projectId: PROJECT_ID,
+        },
+        DIAG_APP_NAME
+      );
+    adminDb = getAdminFirestore(adminApp, FIRESTORE_DATABASE_ID);
+    stepAOk = true;
+    steps.push({
+      step: 'a',
+      title: 'Khởi tạo Firebase Admin SDK (ADC) & chọn Database có tên',
+      status: 'success',
+      message: `Đã khởi tạo Admin SDK (Application Default Credentials) cho project "${PROJECT_ID}" và database "${FIRESTORE_DATABASE_ID}".`,
+    });
+  } catch (err: any) {
+    steps.push({
+      step: 'a',
+      title: 'Khởi tạo Firebase Admin SDK (ADC) & chọn Database có tên',
+      status: 'error',
+      message: `Lỗi khởi tạo Admin SDK: ${sanitizeDiagError(err)}`,
+    });
+  }
+
+  // Bước b: Đếm số tài liệu trong collection workOrders bằng count aggregation
+  if (!adminDb) {
+    steps.push({
+      step: 'b',
+      title: 'Đếm số tài liệu trong collection workOrders',
+      status: 'error',
+      message: 'Không thực hiện được do bước (a) khởi tạo thất bại.',
+    });
+  } else {
+    try {
+      const countSnapshot = await adminDb.collection('workOrders').count().get();
+      const workOrdersCount = Number(countSnapshot.data().count || 0);
+      stepBOk = true;
+      steps.push({
+        step: 'b',
+        title: 'Đếm số tài liệu trong collection workOrders',
+        status: 'success',
+        message: `Đếm thành công bằng quyền máy chủ: ${workOrdersCount} tài liệu trong workOrders.`,
+        details: { workOrdersCount },
+      });
+    } catch (err: any) {
+      steps.push({
+        step: 'b',
+        title: 'Đếm số tài liệu trong collection workOrders',
+        status: 'error',
+        message: `Lỗi đọc/đếm workOrders bằng quyền máy chủ: ${sanitizeDiagError(err)}`,
+      });
+    }
+  }
+
+  // Bước c: Đọc 1 tài liệu bất kỳ của collection locations, chỉ trả về số lượng trường
+  if (!adminDb) {
+    steps.push({
+      step: 'c',
+      title: 'Đọc 1 tài liệu từ collection locations (chỉ trả số lượng trường)',
+      status: 'error',
+      message: 'Không thực hiện được do bước (a) khởi tạo thất bại.',
+    });
+  } else {
+    try {
+      const locSnap = await adminDb.collection('locations').limit(1).get();
+      stepCOk = true;
+      if (locSnap.empty) {
+        steps.push({
+          step: 'c',
+          title: 'Đọc 1 tài liệu từ collection locations (chỉ trả số lượng trường)',
+          status: 'success',
+          message: 'Truy vấn thành công nhưng collection locations hiện chưa có tài liệu (0 trường).',
+          details: { docFound: false, fieldCount: 0 },
+        });
+      } else {
+        const docData = locSnap.docs[0].data() || {};
+        const fieldCount = Object.keys(docData).length;
+        steps.push({
+          step: 'c',
+          title: 'Đọc 1 tài liệu từ collection locations (chỉ trả số lượng trường)',
+          status: 'success',
+          message: `Đọc thành công 1 tài liệu locations (số lượng trường: ${fieldCount}).`,
+          details: { docFound: true, fieldCount },
+        });
+      }
+    } catch (err: any) {
+      steps.push({
+        step: 'c',
+        title: 'Đọc 1 tài liệu từ collection locations (chỉ trả số lượng trường)',
+        status: 'error',
+        message: `Lỗi đọc locations bằng quyền máy chủ: ${sanitizeDiagError(err)}`,
+      });
+    }
+  }
+
+  // Bước d: Nếu a hoặc b (hoặc c) lỗi, kiểm tra sự tồn tại biến môi trường (có/không) & kết nối Metadata Server
+  if (!stepAOk || !stepBOk || !stepCOk) {
+    const envNames = [
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_CLOUD_PROJECT',
+      'GCLOUD_PROJECT',
+      'FIREBASE_CONFIG',
+      'K_SERVICE',
+      'K_REVISION',
+      'CLOUD_RUN_JOB',
+    ];
+    const envVarsPresence: Record<string, 'có' | 'không'> = {};
+    for (const name of envNames) {
+      envVarsPresence[name] =
+        typeof process.env[name] === 'string' && process.env[name]!.trim().length > 0
+          ? 'có'
+          : 'không';
+    }
+
+    let metadataReachable = false;
+    let metadataStatusText = 'Không kết nối được';
+    let serviceAccountExposed = 'không rõ';
+
+    try {
+      const metaRes = await fetch(
+        'http://metadata.google.internal/computeMetadata/v1/project/project-id',
+        {
+          headers: { 'Metadata-Flavor': 'Google' },
+          signal: AbortSignal.timeout(2000),
+        }
+      );
+      metadataReachable = metaRes.ok;
+      metadataStatusText = metaRes.ok
+        ? `Kết nối được (HTTP ${metaRes.status})`
+        : `Phản hồi HTTP ${metaRes.status}`;
+
+      if (metaRes.ok) {
+        try {
+          const saRes = await fetch(
+            'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/scopes',
+            {
+              headers: { 'Metadata-Flavor': 'Google' },
+              signal: AbortSignal.timeout(1500),
+            }
+          );
+          serviceAccountExposed = saRes.ok
+            ? `có (HTTP ${saRes.status})`
+            : `không (HTTP ${saRes.status})`;
+        } catch (saErr: any) {
+          serviceAccountExposed = `lỗi kiểm tra (${sanitizeDiagError(saErr)})`;
+        }
+      }
+    } catch (metaErr: any) {
+      metadataReachable = false;
+      metadataStatusText = `Không kết nối được (${sanitizeDiagError(metaErr)})`;
+    }
+
+    steps.push({
+      step: 'd',
+      title: 'Kiểm tra biến môi trường & kết nối Metadata Server của Google',
+      status: 'info',
+      message: metadataReachable
+        ? 'Máy chủ kết nối được Google Metadata Server; xem chi tiết biến môi trường (có/không) bên dưới.'
+        : 'Máy chủ không kết nối được Google Metadata Server và thiếu chứng chỉ ADC.',
+      details: {
+        envVarsPresence,
+        metadataServerReachable: metadataReachable,
+        metadataServerStatus: metadataStatusText,
+        defaultServiceAccountAvailable: serviceAccountExposed,
+      },
+    });
+  }
+
+  res.json({
+    ok: stepAOk && stepBOk && stepCOk,
+    projectId: PROJECT_ID,
+    databaseId: FIRESTORE_DATABASE_ID,
+    checkedAt: new Date().toISOString(),
+    steps,
+  });
+});
+
+// -------------------------------------------------------------
+// VHMN READ-ONLY SUMMARY ENDPOINT (Google Apps Script / External Server)
+// -------------------------------------------------------------
+const VHMN_SUMMARY_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+let vhmnSummaryCache: {
+  docKeyHash: string;
+  expiresAt: number;
+  payload: { at: string; sites: any[] };
+} | null = null;
+
+function sanitizePlanStatusForVhmn(raw: any) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!raw.tenKeHoach && !raw.trangThaiKy) return null;
+  return {
+    tenKeHoach: String(raw.tenKeHoach || ''),
+    hanKeTiep: String(raw.hanKeTiep || ''),
+    trangThaiKy: String(raw.trangThaiKy || ''),
+    tienDo: raw.tienDo === null || raw.tienDo === undefined ? null : String(raw.tienDo),
+    soMucKhongDat: Number(raw.soMucKhongDat ?? 0) || 0,
+    coMucKhanCap: Boolean(raw.coMucKhanCap),
+  };
+}
+
+function sanitizeViecItemForVhmn(raw: any) {
+  return {
+    id: String(raw?.id || ''),
+    ma: String(raw?.ma || ''),
+    tieuDe: String(raw?.tieuDe || ''),
+    uuTien: String(raw?.uuTien || 'trung bình'),
+    trangThai: String(raw?.trangThai || ''),
+    nguoiPhuTrach: String(raw?.nguoiPhuTrach || ''),
+    ngayTao: String(raw?.ngayTao || ''),
+    han: raw?.han ? String(raw.han) : null,
+    ngayXong: raw?.ngayXong ? String(raw.ngayXong) : null,
+  };
+}
+
+app.all('/api/vhmn/summary', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    return res.status(405).json({ error: 'method_not_allowed' });
+  }
+
+  const expectedApiKey = (process.env.KT_API_KEY || '').trim();
+  const summaryDocId = (process.env.KT_SUMMARY_DOC_ID || '').trim();
+
+  if (!expectedApiKey || !summaryDocId) {
+    return res.status(503).json({ error: 'not_configured' });
+  }
+
+  const rawHeader = req.headers['x-api-key'];
+  const providedKey = typeof rawHeader === 'string' ? rawHeader : '';
+  const expectedBuf = Buffer.from(expectedApiKey, 'utf8');
+  const providedBuf = Buffer.from(providedKey, 'utf8');
+
+  const isKeyValid =
+    expectedBuf.length > 0 &&
+    providedBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(providedBuf, expectedBuf);
+
+  if (!isKeyValid) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+
+  // Reject unsafe docId characters without logging the value
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(summaryDocId)) {
+    return res.status(502).json({ error: 'upstream' });
+  }
+
+  const docKeyHash = crypto.createHash('sha256').update(summaryDocId).digest('hex');
+  const now = Date.now();
+  if (
+    vhmnSummaryCache &&
+    vhmnSummaryCache.docKeyHash === docKeyHash &&
+    now < vhmnSummaryCache.expiresAt
+  ) {
+    return res.status(200).json(vhmnSummaryCache.payload);
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    let fsRes: globalThis.Response;
+    try {
+      const firestoreDocUrl = `${FIRESTORE_BASE}/kyThuatTongHop/${encodeURIComponent(summaryDocId)}`;
+      fsRes = await fetch(firestoreDocUrl, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!fsRes.ok) {
+      console.error(`[VHMN Summary] Upstream HTTP status: ${fsRes.status}`);
+      return res.status(502).json({ error: 'upstream' });
+    }
+
+    const rawJson = await fsRes.json();
+    const parsedDoc = parseFirestoreDoc(rawJson);
+
+    if (!parsedDoc || !parsedDoc.sites || typeof parsedDoc.sites !== 'object') {
+      console.error('[VHMN Summary] Upstream document missing sites payload');
+      return res.status(502).json({ error: 'upstream' });
+    }
+
+    const sites: any[] = [];
+    for (const [siteKey, rawSiteVal] of Object.entries(parsedDoc.sites as Record<string, any>)) {
+      if (!rawSiteVal || typeof rawSiteVal !== 'object') continue;
+      const khuVuc = String(rawSiteVal.siteCode ?? siteKey ?? '').trim();
+      if (!/^\d+$/.test(khuVuc)) continue;
+
+      const rawViec = Array.isArray(rawSiteVal.viec) ? rawSiteVal.viec : [];
+      const counts = rawSiteVal.counts && typeof rawSiteVal.counts === 'object' ? rawSiteVal.counts : {};
+
+      // Fallback cho anToan nếu doc chưa sync lại sang schemaVersion 2
+      let anToan = sanitizePlanStatusForVhmn(rawSiteVal.anToan);
+      if (!anToan && rawSiteVal.ppm && typeof rawSiteVal.ppm === 'object') {
+        const ppm = rawSiteVal.ppm;
+        if (ppm.safetyPlanTitle || ppm.safetyState) {
+          anToan = {
+            tenKeHoach: String(ppm.safetyPlanTitle || ''),
+            hanKeTiep: String(ppm.safetyNextDue || ''),
+            trangThaiKy: String(ppm.safetyState || ''),
+            tienDo: null,
+            soMucKhongDat: Number(ppm.safetyFailCount ?? 0) || 0,
+            coMucKhanCap: Boolean(ppm.safetyHasKC),
+          };
+        }
+      }
+
+      sites.push({
+        khuVuc,
+        tenKhuVuc: String(rawSiteVal.locationName || ''),
+        dangMo:
+          typeof rawSiteVal.dangMo === 'number'
+            ? rawSiteVal.dangMo
+            : Number(counts.dangMo ?? 0) || 0,
+        quaHan:
+          typeof rawSiteVal.quaHan === 'number'
+            ? rawSiteVal.quaHan
+            : Number(counts.quaHan ?? 0) || 0,
+        choVatTu:
+          typeof rawSiteVal.choVatTu === 'number'
+            ? rawSiteVal.choVatTu
+            : Number(counts.choVatTu ?? 0) || 0,
+        choDuyet:
+          typeof rawSiteVal.choDuyet === 'number'
+            ? rawSiteVal.choDuyet
+            : Number(counts.choDuyet ?? 0) || 0,
+        xongTrongThang:
+          typeof rawSiteVal.xongTrongThang === 'number' ? rawSiteVal.xongTrongThang : 0,
+        viec: rawViec.map(sanitizeViecItemForVhmn),
+        baoDuong: sanitizePlanStatusForVhmn(rawSiteVal.baoDuong),
+        anToan,
+      });
+    }
+
+    sites.sort((a, b) => Number(a.khuVuc) - Number(b.khuVuc));
+
+    const payload = {
+      at: String(parsedDoc.dataAt || parsedDoc.generatedAt || new Date().toISOString()),
+      sites,
+    };
+
+    vhmnSummaryCache = {
+      docKeyHash,
+      expiresAt: now + VHMN_SUMMARY_CACHE_TTL_MS,
+      payload,
+    };
+
+    return res.status(200).json(payload);
+  } catch (err: any) {
+    console.error('[VHMN Summary] Upstream fetch exception:', err?.name || 'Error');
+    return res.status(502).json({ error: 'upstream' });
   }
 });
 

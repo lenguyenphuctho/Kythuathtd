@@ -12,6 +12,7 @@ import {
 } from '../../types';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
+import { isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
 import { MapPin, Cpu, Clock, User, AlertCircle, AlertTriangle, FileText, Wrench, Store, Users, Building, CheckSquare } from 'lucide-react';
 
@@ -34,10 +35,7 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
   allowedUsers,
   onClick,
 }) => {
-  const isOverdue =
-    workOrder.dueDate &&
-    !isWorkOrderCompleted(workOrder) &&
-    new Date(workOrder.dueDate).getTime() < Date.now();
+  const isOverdue = isWorkOrderOverdue(workOrder);
 
   const origin = getWorkOrderOrigin(workOrder);
   const displayUsers = allUsers && allUsers.length > 0 ? allUsers : technicians;

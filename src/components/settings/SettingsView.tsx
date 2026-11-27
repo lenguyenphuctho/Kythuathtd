@@ -19,22 +19,55 @@ import {
   FileText,
   Globe,
   Link2,
+  XCircle,
+  Loader2,
+  AlertTriangle,
+  Share2,
+  RotateCcw,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { seedSampleData } from '../../services/sampleData';
-import firebaseConfig from '../../../firebase-applet-config.json';
-import { CompanySettings, DEFAULT_PUBLIC_BASE_URL } from '../../types';
-import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType, reportDatabaseError } from '../../services/firebase';
+import {
+  AdminKtSummaryConfig,
+  CompanySettings,
+  DEFAULT_PUBLIC_BASE_URL,
+  KT_SUMMARY_METRIC_ITEMS,
+  KtSummaryMetricKey,
+  KtSummaryMetricsConfig,
+  LocationItem,
+  MaintenancePlan,
+  UserProfile,
+  WorkOrder,
+} from '../../types';
+import { doc, setDoc, onSnapshot } from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType, reportDatabaseError } from '../../services/firebase';
 import { compressImage } from '../../utils/imageCompressor';
+import {
+  forceSyncKtSummaryNow,
+  initializeKtSummary,
+  regenerateKtSummaryDocId,
+  resolveEnabledMetrics,
+  saveKtSummaryEnabledMetrics,
+} from '../../services/ktSummaryService';
 
 interface SettingsViewProps {
+  workOrders?: WorkOrder[];
+  locations?: LocationItem[];
+  maintenancePlans?: MaintenancePlan[];
+  users?: UserProfile[];
+  ktSummaryConfig?: AdminKtSummaryConfig | null;
   onSuccessToast: (msg: string) => void;
   onError: (msg: string) => void;
   onRefreshAll: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  workOrders = [],
+  locations = [],
+  maintenancePlans = [],
+  users = [],
+  ktSummaryConfig = null,
   onSuccessToast,
   onError,
   onRefreshAll,
@@ -53,6 +86,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [publicBaseUrl, setPublicBaseUrl] = useState<string>(DEFAULT_PUBLIC_BASE_URL);
   const [isSavingCompany, setIsSavingCompany] = useState(false);
   const [isCompressingLogo, setIsCompressingLogo] = useState(false);
+
+  // Server Firestore ADC diagnostic state (Admin only)
+  const [isTestingServerFirestore, setIsTestingServerFirestore] = useState(false);
+  const [serverDiagError, setServerDiagError] = useState<string | null>(null);
+  const [serverDiagResult, setServerDiagResult] = useState<{
+    ok: boolean;
+    projectId: string;
+    databaseId: string;
+    checkedAt: string;
+    steps: Array<{
+      step: 'a' | 'b' | 'c' | 'd';
+      title: string;
+      status: 'success' | 'error' | 'info';
+      message: string;
+      details?: Record<string, any>;
+    }>;
+  } | null>(null);
+
+  // KT-CSVC Summary Sync State (Admin only)
+  const [ktMetrics, setKtMetrics] = useState<KtSummaryMetricsConfig>(() =>
+    resolveEnabledMetrics(ktSummaryConfig?.enabledMetrics)
+  );
+  const [isKtInitializing, setIsKtInitializing] = useState(false);
+  const [isKtSyncingNow, setIsKtSyncingNow] = useState(false);
+  const [isKtRegenerating, setIsKtRegenerating] = useState(false);
+  const [isKtSavingMetrics, setIsKtSavingMetrics] = useState(false);
+  const [showRegenerateConfirm, setShowRegenerateConfirm] = useState(false);
+  const [copiedKtDocId, setCopiedKtDocId] = useState(false);
+  const [regeneratedNotice, setRegeneratedNotice] = useState(false);
+
+  useEffect(() => {
+    setKtMetrics(resolveEnabledMetrics(ktSummaryConfig?.enabledMetrics));
+  }, [ktSummaryConfig?.enabledMetrics]);
 
   // Load existing company profile with realtime listener and connection error reporting
   useEffect(() => {
@@ -159,6 +225,161 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onError('Lỗi khi nạp dữ liệu mẫu');
     } finally {
       setIsSeeding(false);
+    }
+  };
+
+  const handleTestServerFirestore = async () => {
+    if (!isAdmin) {
+      onError('Chỉ Quản trị viên mới có quyền thực hiện kiểm tra này.');
+      return;
+    }
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      onError('Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.');
+      return;
+    }
+
+    try {
+      setIsTestingServerFirestore(true);
+      setServerDiagError(null);
+      const idToken = await currentUser.getIdToken();
+      const res = await fetch('/api/diag/server-firestore', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = json?.error || `Lỗi kiểm tra (${res.status})`;
+        setServerDiagError(msg);
+        setServerDiagResult(null);
+        onError(msg);
+        return;
+      }
+      setServerDiagResult(json);
+    } catch (err: any) {
+      const msg = err?.message || 'Không thể kết nối máy chủ để kiểm tra.';
+      setServerDiagError(msg);
+      setServerDiagResult(null);
+      onError(msg);
+    } finally {
+      setIsTestingServerFirestore(false);
+    }
+  };
+
+  const handleInitializeKtSummary = async () => {
+    if (!isAdmin || userProfile?.role !== 'admin') {
+      onError('Chỉ Quản trị viên mới có quyền khởi tạo đồng bộ.');
+      return;
+    }
+    try {
+      setIsKtInitializing(true);
+      setRegeneratedNotice(false);
+      const res = await initializeKtSummary({
+        workOrders,
+        locations,
+        maintenancePlans,
+        users,
+        enabledMetrics: ktMetrics,
+      });
+      onSuccessToast(`Đã khởi tạo và đồng bộ số liệu lúc ${res.syncedAtText}`);
+    } catch (err: any) {
+      onError(err?.message || 'Không thể khởi tạo đồng bộ KT-CSVC. Vui lòng kiểm tra Security Rules.');
+    } finally {
+      setIsKtInitializing(false);
+    }
+  };
+
+  const handleSyncKtSummaryNow = async () => {
+    if (!isAdmin || userProfile?.role !== 'admin') {
+      onError('Chỉ Quản trị viên mới có quyền cập nhật số liệu tổng hợp.');
+      return;
+    }
+    try {
+      setIsKtSyncingNow(true);
+      const res = await forceSyncKtSummaryNow({
+        workOrders,
+        locations,
+        maintenancePlans,
+        users,
+        enabledMetrics: ktMetrics,
+        configOverride: ktSummaryConfig,
+      });
+      onSuccessToast(`Đã cập nhật số liệu tổng hợp lúc ${res.syncedAtText}`);
+    } catch (err: any) {
+      onError(err?.message || 'Không thể cập nhật số liệu KT-CSVC.');
+    } finally {
+      setIsKtSyncingNow(false);
+    }
+  };
+
+  const handleCopyKtDocId = async () => {
+    const docId = ktSummaryConfig?.summaryDocId;
+    if (!docId || !isAdmin) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(docId);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = docId;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopiedKtDocId(true);
+      setTimeout(() => setCopiedKtDocId(false), 2500);
+      onSuccessToast('Đã sao chép Mã tài liệu tổng hợp!');
+    } catch {
+      onError('Không thể sao chép tự động, vui lòng bôi đen để chép thủ công.');
+    }
+  };
+
+  const handleConfirmRegenerateKtDocId = async () => {
+    if (!isAdmin || userProfile?.role !== 'admin') {
+      onError('Chỉ Quản trị viên mới có quyền tạo lại mã.');
+      return;
+    }
+    try {
+      setIsKtRegenerating(true);
+      const res = await regenerateKtSummaryDocId({
+        workOrders,
+        locations,
+        maintenancePlans,
+        users,
+      });
+      setShowRegenerateConfirm(false);
+      setRegeneratedNotice(true);
+      onSuccessToast(
+        `Đã tạo mã mới lúc ${res.syncedAtText}. Phải cập nhật lại Secret KT_SUMMARY_DOC_ID và báo người quản lý web KT-CSVC.`
+      );
+    } catch (err: any) {
+      onError(err?.message || 'Không thể tạo lại mã tài liệu tổng hợp.');
+    } finally {
+      setIsKtRegenerating(false);
+    }
+  };
+
+  const handleToggleKtMetric = async (key: KtSummaryMetricKey) => {
+    if (!isAdmin || userProfile?.role !== 'admin') return;
+    const nextMetrics: KtSummaryMetricsConfig = {
+      ...ktMetrics,
+      [key]: !ktMetrics[key],
+    };
+    setKtMetrics(nextMetrics);
+    try {
+      setIsKtSavingMetrics(true);
+      await saveKtSummaryEnabledMetrics(nextMetrics);
+      onSuccessToast('Đã lưu cấu hình chỉ số (áp dụng cho lần cập nhật kế tiếp).');
+    } catch (err: any) {
+      setKtMetrics(ktMetrics);
+      onError(err?.message || 'Không thể lưu cấu hình chỉ số.');
+    } finally {
+      setIsKtSavingMetrics(false);
     }
   };
 
@@ -389,6 +610,378 @@ service cloud.firestore {
           )}
         </form>
       </div>
+
+      {/* Server-side Firestore ADC Diagnostic Card (Admin Only) */}
+      {isAdmin && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-indigo-100 text-indigo-700 rounded-2xl shrink-0">
+                <Server className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Kiểm tra kết nối máy chủ - Firestore
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Thử khả năng máy chủ Express tự đọc Firestore bằng quyền riêng (Application Default Credentials), không dùng token người dùng và không ghi dữ liệu.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleTestServerFirestore}
+              disabled={isTestingServerFirestore}
+              className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-2 disabled:opacity-50 shrink-0 cursor-pointer"
+            >
+              {isTestingServerFirestore ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Đang kiểm tra...</span>
+                </>
+              ) : (
+                <>
+                  <Server className="w-4 h-4" />
+                  <span>Kiểm tra kết nối máy chủ - Firestore</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {serverDiagError && (
+            <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2 font-medium">
+              <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{serverDiagError}</span>
+            </div>
+          )}
+
+          {serverDiagResult && (
+            <div className="space-y-3 pt-2 border-t border-slate-100">
+              <div
+                className={`p-3 rounded-2xl border text-xs flex items-center justify-between gap-2 flex-wrap ${
+                  serverDiagResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-bold">
+                  {serverDiagResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  )}
+                  <span>
+                    {serverDiagResult.ok
+                      ? 'Máy chủ TỰ ĐỌC ĐƯỢC Firestore bằng quyền riêng (ADC).'
+                      : 'Máy chủ CHƯA TỰ ĐỌC ĐƯỢC Firestore bằng quyền riêng (ADC).'}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] opacity-80">
+                  DB: {serverDiagResult.databaseId}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {serverDiagResult.steps.map((s) => (
+                  <div
+                    key={s.step}
+                    className={`p-3 rounded-2xl border text-xs space-y-1.5 ${
+                      s.status === 'success'
+                        ? 'bg-emerald-50/40 border-emerald-200 text-slate-800'
+                        : s.status === 'error'
+                        ? 'bg-rose-50/60 border-rose-200 text-rose-950'
+                        : 'bg-slate-50 border-slate-200 text-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <span
+                        className={`font-black text-sm leading-none mt-0.5 shrink-0 ${
+                          s.status === 'success'
+                            ? 'text-emerald-600'
+                            : s.status === 'error'
+                            ? 'text-rose-600'
+                            : 'text-indigo-600'
+                        }`}
+                      >
+                        {s.status === 'success' ? '✓' : s.status === 'error' ? '✗' : 'ℹ'}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-bold text-slate-900">
+                          Bước {s.step}: {s.title}
+                        </div>
+                        <div className="text-slate-600 mt-0.5 break-words">{s.message}</div>
+
+                        {s.details?.envVarsPresence && (
+                          <div className="mt-2 p-2.5 rounded-xl bg-white border border-slate-200 space-y-1.5">
+                            <div className="text-[11px] font-bold text-slate-700">
+                              Biến môi trường (chỉ báo tồn tại có/không):
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 font-mono text-[11px]">
+                              {Object.entries(s.details.envVarsPresence).map(([envKey, val]) => (
+                                <div key={envKey} className="flex items-center justify-between gap-2 px-2 py-0.5 rounded bg-slate-50">
+                                  <span className="truncate text-slate-700">{envKey}</span>
+                                  <span
+                                    className={`font-bold shrink-0 ${
+                                      val === 'có' ? 'text-emerald-700' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {String(val)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                            <div className="text-[11px] text-slate-700 pt-1 border-t border-slate-100 flex flex-wrap gap-x-4 gap-y-1">
+                              <span>
+                                <strong>Metadata server Google:</strong>{' '}
+                                {s.details.metadataServerStatus}
+                              </span>
+                              <span>
+                                <strong>Tài khoản dịch vụ mặc định:</strong>{' '}
+                                {s.details.defaultServiceAccountAvailable}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Đồng bộ sang web KT-CSVC (Chỉ Admin) */}
+      {isAdmin && userProfile?.role === 'admin' && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 shadow-xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-teal-600 text-white rounded-2xl shadow-xs shrink-0">
+                <Share2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Đồng bộ sang web KT-CSVC
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Tự động tổng hợp số liệu kỹ thuật theo từng cơ sở (không gồm chi phí và thông tin cá nhân) để trang Giám đốc Vận hành đọc trực tiếp.
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-bold text-teal-700 bg-teal-50 px-2.5 py-1 rounded-full border border-teal-100 self-start sm:self-center shrink-0">
+              Chỉ Admin
+            </span>
+          </div>
+
+          {regeneratedNotice && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5 font-semibold">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                Nếu bấm Tạo lại mã, phải cập nhật lại Secret KT_SUMMARY_DOC_ID và báo người quản lý web KT-CSVC. Mã cũ đã bị xóa và không còn đọc được nữa.
+              </span>
+            </div>
+          )}
+
+          {!ktSummaryConfig?.summaryDocId ? (
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-slate-800">
+                  Chưa khởi tạo tài liệu tổng hợp
+                </div>
+                <p className="text-xs text-slate-500">
+                  Bấm <strong>Khởi tạo</strong> để tạo một mã tài liệu ngẫu nhiên 32 ký tự và ghi bảng số liệu tổng hợp đầu tiên.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleInitializeKtSummary}
+                disabled={isKtInitializing}
+                className="px-4 py-2.5 bg-teal-600 hover:bg-teal-700 active:scale-95 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-2 disabled:opacity-50 shrink-0 cursor-pointer"
+              >
+                {isKtInitializing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Đang khởi tạo...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    <span>Khởi tạo</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-700">
+                    Mã tài liệu (chỉ cung cấp cho trang KT-CSVC):
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Cập nhật lúc:{' '}
+                    <strong className="text-slate-800">
+                      {ktSummaryConfig.lastSyncedAtText || 'Chưa cập nhật'}
+                    </strong>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 px-3 py-2.5 rounded-xl bg-white border border-slate-200 font-mono text-xs text-slate-900 select-all break-all">
+                    {ktSummaryConfig.summaryDocId}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={handleCopyKtDocId}
+                    className="px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 active:scale-95 text-white rounded-xl text-xs font-bold transition-all inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    {copiedKtDocId ? (
+                      <>
+                        <Check className="w-4 h-4 text-emerald-400" />
+                        <span>Đã chép</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>Sao chép</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] text-slate-500">
+                    Hệ thống tự động đồng bộ tối đa 1 lần mỗi 10 phút khi Admin mở app và số liệu có thay đổi.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSyncKtSummaryNow}
+                      disabled={isKtSyncingNow || isKtRegenerating}
+                      className="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 active:scale-95 text-white rounded-xl text-xs font-bold shadow-xs transition-all inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      {isKtSyncingNow ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isKtSyncingNow ? 'Đang cập nhật...' : 'Cập nhật ngay'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowRegenerateConfirm(true)}
+                      disabled={isKtSyncingNow || isKtRegenerating}
+                      className="px-3.5 py-2 bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 active:scale-95 rounded-xl text-xs font-bold transition-all inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Tạo lại mã</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-medium flex items-start gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Nếu bấm Tạo lại mã, phải cập nhật lại Secret KT_SUMMARY_DOC_ID và báo người quản lý web KT-CSVC.
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Chọn chỉ số hiển thị trong thẻ */}
+          <div className="pt-2 border-t border-slate-100 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-teal-600" />
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  Chỉ số hiển thị trong thẻ (áp dụng cho lần cập nhật kế tiếp)
+                </h4>
+              </div>
+              {isKtSavingMetrics && (
+                <span className="text-[11px] text-teal-600 font-semibold flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Đang lưu...
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {KT_SUMMARY_METRIC_ITEMS.map((item) => {
+                const checked = ktMetrics[item.key];
+                return (
+                  <label
+                    key={item.key}
+                    className={`flex items-start gap-2.5 p-3 rounded-2xl border text-xs cursor-pointer transition-colors ${
+                      checked
+                        ? 'bg-teal-50/50 border-teal-200 text-slate-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-500'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => handleToggleKtMetric(item.key)}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-bold leading-snug">{item.label}</div>
+                      <div className="text-[11px] opacity-80 mt-0.5">{item.description}</div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal xác nhận Tạo lại mã tài liệu KT-CSVC */}
+      {showRegenerateConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 max-w-md w-full p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-rose-100 text-rose-700 rounded-2xl shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-base font-black text-slate-900">
+                  Xác nhận tạo lại Mã tài liệu?
+                </h4>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Hệ thống sẽ sinh một mã ngẫu nhiên mới 32 ký tự và <strong>xóa tài liệu cũ</strong>. Trang web KT-CSVC đang dùng mã cũ sẽ không đọc được nữa.
+                </p>
+                <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5 mt-2.5">
+                  Nếu bấm Tạo lại mã, phải cập nhật lại Secret KT_SUMMARY_DOC_ID và báo người quản lý web KT-CSVC.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowRegenerateConfirm(false)}
+                disabled={isKtRegenerating}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRegenerateKtDocId}
+                disabled={isKtRegenerating}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                {isKtRegenerating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isKtRegenerating ? 'Đang tạo lại...' : 'Xác nhận tạo lại mã'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Database Seeding Card */}
       {isAdmin && (

@@ -32,12 +32,14 @@ import {
   WorkOrder,
   getPlanType,
   getPlanChecklistMode,
+  getPlanCompletionDays,
   isWorkOrderCompleted,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import {
   getFrequencyLabel,
-  getMaintenanceDueStatus,
+  getPlanExecutionStatus,
+  calculateWorkOrderDueYmd,
   getPlanTypeLabel,
   getTodayHoChiMinh,
   checkAndGenerateMaintenanceWorkOrders,
@@ -45,6 +47,7 @@ import {
 import { getLatestPlanCycleStatus } from '../../utils/checklistUtils';
 import { PlanModal } from './PlanModal';
 import { PpmTemplatesSection } from './PpmTemplatesSection';
+import { PeriodicStatusAndHistorySection } from './PeriodicStatusAndHistorySection';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { deleteDoc, doc, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../services/firebase';
@@ -57,6 +60,7 @@ interface MaintenanceViewProps {
   electricalAssets?: ElectricalAsset[];
   technicians: UserProfile[];
   workOrders: WorkOrder[];
+  onSelectWorkOrder?: (wo: WorkOrder) => void;
   onSuccessToast: (msg: string) => void;
   onError: (msg: string) => void;
   onRefreshAll?: () => void;
@@ -67,6 +71,11 @@ function formatYmdDisplay(ymd?: string): string {
   return m ? `${m[3]}/${m[2]}/${m[1]}` : ymd || '';
 }
 
+function formatYmdDayMonth(ymd?: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec((ymd || '').trim());
+  return m ? `${m[3]}/${m[2]}` : ymd || '';
+}
+
 export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   plans,
   ppmTemplates = {},
@@ -75,6 +84,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   electricalAssets = [],
   technicians,
   workOrders,
+  onSelectWorkOrder,
   onSuccessToast,
   onError,
   onRefreshAll,
@@ -125,17 +135,19 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   const equipmentMap = useMemo(() => new Map(equipmentList.map((e) => [e.id, e])), [equipmentList]);
   const electricalMap = useMemo(() => new Map(electricalAssets.map((ea) => [ea.id, ea])), [electricalAssets]);
 
+  const todayHcm = getTodayHoChiMinh();
+
   // Filter plans
   const filteredPlans = useMemo(() => {
     return plans.filter((plan) => {
       const effectiveType = getPlanType(plan);
       if (planTypeFilter !== 'all' && effectiveType !== planTypeFilter) return false;
 
-      const dueInfo = getMaintenanceDueStatus(plan.nextDue);
+      const dueInfo = getPlanExecutionStatus(plan, workOrders, todayHcm);
 
       if (statusFilter === 'overdue' && (dueInfo.status !== 'overdue' || !plan.active)) return false;
       if (statusFilter === 'due_soon' && (dueInfo.status !== 'due_soon' || !plan.active)) return false;
-      if (statusFilter === 'upcoming' && (dueInfo.status !== 'upcoming' || !plan.active)) return false;
+      if (statusFilter === 'upcoming' && ((dueInfo.status !== 'upcoming' && dueInfo.status !== 'pending_approval') || !plan.active)) return false;
       if (statusFilter === 'inactive' && plan.active) return false;
 
       if (assigneeFilter !== 'all' && plan.assigneeId !== assigneeFilter) return false;
@@ -152,11 +164,15 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
 
       return true;
     });
-  }, [plans, planTypeFilter, statusFilter, assigneeFilter, searchTerm, locationMap, equipmentMap]);
+  }, [plans, workOrders, todayHcm, planTypeFilter, statusFilter, assigneeFilter, searchTerm, locationMap, equipmentMap]);
 
-  // Metrics summary
-  const overdueCount = plans.filter((p) => p.active && getMaintenanceDueStatus(p.nextDue).status === 'overdue').length;
-  const dueSoonCount = plans.filter((p) => p.active && getMaintenanceDueStatus(p.nextDue).status === 'due_soon').length;
+  // Metrics summary (tính theo hạn hoàn thành công việc & loại trừ việc Chờ duyệt / Hoàn thành)
+  const overdueCount = plans.filter(
+    (p) => p.active && getPlanExecutionStatus(p, workOrders, todayHcm).status === 'overdue'
+  ).length;
+  const dueSoonCount = plans.filter(
+    (p) => p.active && getPlanExecutionStatus(p, workOrders, todayHcm).status === 'due_soon'
+  ).length;
 
   const handleOpenCreateModal = (type: MaintenancePlanType) => {
     setEditingPlan(null);
@@ -169,15 +185,24 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
     if (!userProfile) return;
     try {
       setIsScanning(true);
+      let codeErrorMsg: string | null = null;
       const count = await checkAndGenerateMaintenanceWorkOrders(
         plans,
         workOrders,
         userProfile,
-        ppmTemplates
+        ppmTemplates,
+        {
+          onCodeError: (msg) => {
+            codeErrorMsg = msg;
+          },
+        }
       );
       if (count > 0) {
         onSuccessToast(`Đã tự động tạo mới ${count} phiếu công việc bảo dưỡng / an toàn`);
-      } else {
+      }
+      if (codeErrorMsg) {
+        onError(codeErrorMsg);
+      } else if (count === 0) {
         onSuccessToast('Tất cả kế hoạch đã được đồng bộ, không có kế hoạch nào cần tạo thêm phiếu lúc này');
       }
       onRefreshAll?.();
@@ -232,7 +257,6 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
 
   // Map plans to day of month
   const monthString = `${year}-${String(month + 1).padStart(2, '0')}`;
-  const todayHcm = getTodayHoChiMinh();
   const monthPlans = useMemo(() => {
     return filteredPlans.filter((p) => p.nextDue.startsWith(monthString));
   }, [filteredPlans, monthString]);
@@ -473,7 +497,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             const loc = locationMap.get(plan.locationId);
             const eq = plan.equipmentId ? equipmentMap.get(plan.equipmentId) : null;
             const ea = plan.electricalAssetId ? electricalMap.get(plan.electricalAssetId) : null;
-            const dueInfo = getMaintenanceDueStatus(plan.nextDue);
+            const dueInfo = getPlanExecutionStatus(plan, workOrders, todayHcm);
             const effectiveType = getPlanType(plan);
             const isSafety = effectiveType === 'safety';
             const latestCycle = getLatestPlanCycleStatus(plan.id, workOrders);
@@ -553,6 +577,19 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                       <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <span>Hạn kế tiếp: <strong>{formatYmdDisplay(plan.nextDue)}</strong></span>
                     </div>
+
+                    {(() => {
+                      const days = getPlanCompletionDays(plan);
+                      const completionYmd = calculateWorkOrderDueYmd(plan.nextDue, days);
+                      return (
+                        <div className="flex items-center gap-1.5 text-slate-500">
+                          <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span>
+                            Hạn hoàn thành: <strong>{formatYmdDayMonth(completionYmd)}</strong> ({days} ngày)
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {latestCycle && (
                       <div className="flex items-center justify-between gap-2 pt-1.5 mt-1 border-t border-slate-100">
@@ -713,7 +750,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
 
                   <div className="space-y-1 mt-1 overflow-y-auto max-h-16">
                     {dayPlans.map((p) => {
-                      const due = getMaintenanceDueStatus(p.nextDue);
+                      const due = getPlanExecutionStatus(p, workOrders, todayHcm);
                       const typeShort = getPlanType(p) === 'safety' ? '[AT]' : '[BD]';
                       const dotBg =
                         due.status === 'overdue'
@@ -746,6 +783,15 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Khối "Kỳ này" & "Lịch sử" phiếu Bảo dưỡng & An toàn */}
+      <PeriodicStatusAndHistorySection
+        plans={plans}
+        workOrders={workOrders}
+        locations={locations}
+        technicians={technicians}
+        onSelectWorkOrder={onSelectWorkOrder}
+      />
 
       {/* Plan Modal (conditional mount resets form hooks cleanly for each plan/type) */}
       {isPlanModalOpen && (

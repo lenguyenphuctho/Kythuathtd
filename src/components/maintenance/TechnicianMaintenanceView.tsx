@@ -17,19 +17,22 @@ import {
   Layers,
   ShieldCheck,
 } from 'lucide-react';
-import { WorkOrder, LocationItem, EquipmentItem, MaintenancePlanType, PpmTemplate, isWorkOrderCompleted } from '../../types';
+import { WorkOrder, LocationItem, EquipmentItem, MaintenancePlan, MaintenancePlanType, PpmTemplate, UserProfile, isWorkOrderCompleted } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge } from '../common/Badge';
 import { formatDateOnly } from '../../utils/formatters';
 import { getTodayHoChiMinh, getWorkOrderDueYmd } from '../../utils/maintenanceUtils';
 import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
 import { PpmTemplatesSection } from './PpmTemplatesSection';
+import { PeriodicStatusAndHistorySection } from './PeriodicStatusAndHistorySection';
 
 interface TechnicianMaintenanceViewProps {
   workOrders: WorkOrder[];
+  plans?: MaintenancePlan[];
   ppmTemplates?: Partial<Record<MaintenancePlanType, PpmTemplate>>;
   locations: LocationItem[];
   equipmentList: EquipmentItem[];
+  technicians?: UserProfile[];
   onSelectWorkOrder: (wo: WorkOrder, readOnly?: boolean) => void;
   onOpenCreateSelfJob?: () => void;
   initialSubTab?: 'periodic' | 'completed';
@@ -37,9 +40,11 @@ interface TechnicianMaintenanceViewProps {
 
 export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps> = ({
   workOrders,
+  plans = [],
   ppmTemplates = {},
   locations,
   equipmentList,
+  technicians = [],
   onSelectWorkOrder,
   onOpenCreateSelfJob,
   initialSubTab = 'periodic',
@@ -272,8 +277,9 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
             <div className="space-y-3">
               {periodicTasks.map((wo) => {
                 const daysDiff = getDaysDiff(wo.dueDate);
-                const isOverdue = daysDiff < 0;
-                const isWithin7Days = daysDiff >= 0 && daysDiff <= 7;
+                const isPendingApproval = wo.status === 'Chờ duyệt';
+                const isOverdue = !isPendingApproval && daysDiff < 0;
+                const isWithin7Days = !isPendingApproval && daysDiff >= 0 && daysDiff <= 7;
                 const eqName = getEquipmentName(wo.equipmentId);
                 const locName = getLocationName(wo.locationId);
 
@@ -550,6 +556,16 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
           )}
         </div>
       )}
+
+      {/* Khối "Kỳ này" & "Lịch sử" phiếu Bảo dưỡng & An toàn */}
+      <PeriodicStatusAndHistorySection
+        compact
+        plans={plans}
+        workOrders={workOrders}
+        locations={locations}
+        technicians={technicians}
+        onSelectWorkOrder={(wo) => onSelectWorkOrder(wo, isWorkOrderCompleted(wo))}
+      />
     </div>
   );
 };

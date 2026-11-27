@@ -40,6 +40,8 @@ import { WorkOrderDetailModal } from './WorkOrderDetailModal';
 import { ZaloShareModal } from './ZaloShareModal';
 import { AdminQuickAssignModal } from './AdminQuickAssignModal';
 import { normalizeVietnamese } from '../../utils/formatters';
+import { isWorkOrderOverdue } from '../../utils/maintenanceUtils';
+import { isPeriodicMaintenanceOrder } from '../../utils/checklistUtils';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
 import { triggerPushNotification } from '../../services/pushNotificationService';
@@ -87,6 +89,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [storeFilter, setStoreFilter] = useState<string>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
+  const [showPeriodicOrders, setShowPeriodicOrders] = useState<boolean>(false);
   const [showFiltersMobile, setShowFiltersMobile] = useState(false);
 
   // Sync status filter if navigated with filter from dashboard
@@ -151,8 +154,12 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         }
       }
 
+      // 1a. Mặc định ẩn phiếu định kỳ Bảo dưỡng & An toàn (việc con <mã>_item<n> vẫn hiện như việc thường)
+      if (!showPeriodicOrders && isPeriodicMaintenanceOrder(wo)) {
+        return false;
+      }
+
       // 1b. Mobile Quick Chip Filter & Status shortcuts
-      const nowMs = Date.now();
       if ((activeChip === 'pending' || statusFilter === 'pending') && isWorkOrderCompleted(wo)) {
         return false;
       }
@@ -167,9 +174,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
       if (activeChip === 'Hoàn thành' && !isWorkOrderCompleted(wo)) return false;
       if (activeChip === 'self_created' && getWorkOrderOrigin(wo) !== 'KTV tự tạo') return false;
       if (activeChip === 'overdue' || statusFilter === 'overdue') {
-        if (!wo.dueDate || isWorkOrderCompleted(wo)) return false;
-        const dueTime = new Date(wo.dueDate).getTime();
-        if (isNaN(dueTime) || dueTime >= nowMs) return false;
+        if (!isWorkOrderOverdue(wo)) return false;
       }
 
       // 2. Status filter
@@ -258,6 +263,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
     sourceFilter,
     storeFilter,
     assigneeFilter,
+    showPeriodicOrders,
     searchTerm,
     locationMap,
     equipmentMap,
@@ -270,7 +276,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
   // Reset page when filters change
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, activeChip, statusFilter, ackFilter, priorityFilter, sourceFilter, storeFilter, assigneeFilter]);
+  }, [searchTerm, activeChip, statusFilter, ackFilter, priorityFilter, sourceFilter, storeFilter, assigneeFilter, showPeriodicOrders]);
 
   const totalPages = Math.ceil(filteredWorkOrders.length / pageSize) || 1;
   const paginatedWorkOrders = useMemo(() => {
@@ -296,6 +302,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
     setSourceFilter('all');
     setStoreFilter('all');
     setAssigneeFilter('all');
+    setShowPeriodicOrders(false);
     setSearchTerm('');
   };
 
@@ -528,6 +535,32 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
           })}
         </div>
 
+        {/* Toggle hiện cả phiếu bảo dưỡng & an toàn (mặc định tắt) */}
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={showPeriodicOrders}
+            onClick={() => setShowPeriodicOrders((prev) => !prev)}
+            className="inline-flex items-center gap-2.5 min-h-[36px] px-1 py-1 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer touch-manipulation"
+          >
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                showPeriodicOrders ? 'bg-blue-600' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                  showPeriodicOrders ? 'translate-x-4' : 'translate-x-1'
+                }`}
+              />
+            </span>
+            <span className="text-xs font-semibold text-slate-700 select-none">
+              Hiện cả phiếu bảo dưỡng &amp; an toàn
+            </span>
+          </button>
+        </div>
+
         {/* Filter Dropdowns (Visible on desktop or when toggled on mobile) */}
         <div
           className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-100 ${
@@ -717,10 +750,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
             {paginatedWorkOrders.map((wo) => {
-              const isOverdue =
-                wo.dueDate &&
-                !isWorkOrderCompleted(wo) &&
-                new Date(wo.dueDate).getTime() < Date.now();
+              const isOverdue = isWorkOrderOverdue(wo);
               const isUnacknowledged = wo.acknowledged === false;
 
               return (

@@ -20,6 +20,10 @@ import {
   EquipmentItem,
   UserProfile,
   ElectricalAsset,
+  DEFAULT_PLAN_COMPLETION_DAYS,
+  MIN_PLAN_COMPLETION_DAYS,
+  MAX_PLAN_COMPLETION_DAYS,
+  getPlanCompletionDays,
   getPlanType,
   getPlanChecklistMode,
 } from '../../types';
@@ -27,6 +31,7 @@ import {
   getTodayHoChiMinh,
   getNextBiweeklyMondayDue,
   getPlanTypeLabel,
+  calculateWorkOrderDueYmd,
 } from '../../utils/maintenanceUtils';
 import { TemplatePreviewModal } from './TemplatePreviewModal';
 import { useAuth } from '../../context/AuthContext';
@@ -100,6 +105,9 @@ export const PlanModal: React.FC<PlanModalProps> = ({
   const [frequencyType, setFrequencyType] = useState<FrequencyType>(plan?.frequencyType || 'thang');
   const [frequencyValue, setFrequencyValue] = useState<number>(plan?.frequencyValue || 1);
   const [nextDue, setNextDue] = useState(plan?.nextDue || todayHcm);
+  const [completionDays, setCompletionDays] = useState<string>(
+    String(plan ? getPlanCompletionDays(plan) : DEFAULT_PLAN_COMPLETION_DAYS)
+  );
   const [assigneeId, setAssigneeId] = useState(plan?.assigneeId || '');
   const [checklist, setChecklist] = useState<string[]>(
     plan?.checklist && plan.checklist.length > 0
@@ -187,6 +195,19 @@ export const PlanModal: React.FC<PlanModalProps> = ({
       return;
     }
 
+    const parsedCompletionDays = Number(completionDays.trim());
+    if (
+      !completionDays.trim() ||
+      !Number.isInteger(parsedCompletionDays) ||
+      parsedCompletionDays < MIN_PLAN_COMPLETION_DAYS ||
+      parsedCompletionDays > MAX_PLAN_COMPLETION_DAYS
+    ) {
+      onError(
+        `Số ngày hoàn thành phải là số nguyên từ ${MIN_PLAN_COMPLETION_DAYS} đến ${MAX_PLAN_COMPLETION_DAYS}`
+      );
+      return;
+    }
+
     try {
       setIsSubmitting(true);
       const assignedTech = technicians.find((t) => t.uid === assigneeId);
@@ -197,6 +218,7 @@ export const PlanModal: React.FC<PlanModalProps> = ({
         locationId,
         frequencyType,
         frequencyValue: frequencyType === 'biweekly_mon_2_4' ? 2 : Number(frequencyValue) || 1,
+        completionDays: parsedCompletionDays,
         nextDue,
         checklistMode: effectiveMode,
         checklist: effectiveMode === 'template' ? plan?.checklist || [] : checklist,
@@ -466,6 +488,48 @@ export const PlanModal: React.FC<PlanModalProps> = ({
                       </option>
                     ))}
                   </select>
+                </div>
+              </div>
+
+              {/* Số ngày hoàn thành (1..13, mặc định 3) */}
+              <div className="pt-2 border-t border-slate-200/80">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-center">
+                  <div>
+                    <label
+                      htmlFor="plan-completion-days"
+                      className="block text-[11px] font-bold text-slate-600 mb-1"
+                    >
+                      Số ngày hoàn thành (1–13 ngày)
+                    </label>
+                    <input
+                      id="plan-completion-days"
+                      type="number"
+                      inputMode="numeric"
+                      min={MIN_PLAN_COMPLETION_DAYS}
+                      max={MAX_PLAN_COMPLETION_DAYS}
+                      step={1}
+                      required
+                      value={completionDays}
+                      onChange={(e) => setCompletionDays(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-900 bg-white font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 text-[11px] text-slate-600 leading-relaxed bg-white/80 rounded-xl px-3 py-2 border border-slate-200/80">
+                    <div>Tính cả ngày kế hoạch. Ví dụ kế hoạch thứ Hai, 3 ngày thì hạn là thứ Tư.</div>
+                    {nextDue &&
+                      Number.isInteger(Number(completionDays)) &&
+                      Number(completionDays) >= MIN_PLAN_COMPLETION_DAYS &&
+                      Number(completionDays) <= MAX_PLAN_COMPLETION_DAYS && (
+                        <div className="mt-1 text-blue-700 font-semibold">
+                          Hạn hoàn thành kỳ tới dự kiến:{' '}
+                          <span className="font-mono font-bold">
+                            {formatYmdDisplay(
+                              calculateWorkOrderDueYmd(nextDue, Number(completionDays))
+                            )}
+                          </span>
+                        </div>
+                      )}
+                  </div>
                 </div>
               </div>
 

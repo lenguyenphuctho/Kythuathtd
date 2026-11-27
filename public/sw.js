@@ -1,6 +1,6 @@
 // Service Worker: Network-First for UI assets, zero Firestore caching + Web Push
-// Version: v2.34.0 - 15/11/2026 23:05 (UTC+7)
-const CACHE_NAME = 'kt-csvc-v2.34.0-20261115-2305';
+// Version: v2.34.4 - 18/11/2026 17:30 (UTC+7)
+const CACHE_NAME = 'kt-csvc-v2.34.4-20261118-1730';
 
 const STATIC_ASSETS = [
   '/',

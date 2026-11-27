@@ -488,12 +488,25 @@ export function isWorkOrderAssignedTo(wo: WorkOrder, uid?: string | null): boole
 }
 
 
+export type WorkOrderPhotoPhase = 'before' | 'after';
+export type WorkOrderPhotoStorage = 'drive' | 'firestore';
+
 export interface WorkOrderPhoto {
   id: string;
   workOrderId: string;
   kind: 'before' | 'after' | 'checklist';
   itemNo?: string;
-  dataUrl: string; // compressed base64 JPEG < 150KB
+  phase?: WorkOrderPhotoPhase;
+  storage?: WorkOrderPhotoStorage;
+  driveFileId?: string;
+  fileName?: string;
+  thumb?: string; // JPEG data URL max width 240px, quality 0.6 (~10KB)
+  width?: number;
+  height?: number;
+  uploadedBy?: string;
+  uploadedByName?: string;
+  uploadedAt?: string;
+  dataUrl?: string; // legacy compressed base64 JPEG < 150KB
   takenBy: string;
   takenByName: string;
   takenAt: string;
@@ -640,6 +653,10 @@ export const SAFETY_SEVERITY_LEVELS: Record<SafetySeverityCode, SafetySeverityDe
 export const SAFETY_FAIL_SEVERITY_RULE =
   'Bất kỳ hạng mục nào bị đánh Không đạt phải được xếp mức độ';
 
+export const DEFAULT_PLAN_COMPLETION_DAYS = 3;
+export const MIN_PLAN_COMPLETION_DAYS = 1;
+export const MAX_PLAN_COMPLETION_DAYS = 13;
+
 export interface MaintenancePlan {
   id: string;
   planType?: MaintenancePlanType; // Mặc định 'maintenance' cho mọi kế hoạch cũ
@@ -649,6 +666,7 @@ export interface MaintenancePlan {
   locationId: string;
   frequencyType: FrequencyType;
   frequencyValue: number;
+  completionDays?: number; // Số ngày hoàn thành (1..13, mặc định 3) tính cả ngày kế hoạch
   nextDue: string; // YYYY-MM-DD (Asia/Ho_Chi_Minh)
   lastDone?: string; // YYYY-MM-DD
   assigneeId?: string;
@@ -657,6 +675,19 @@ export interface MaintenancePlan {
   checklist: string[];
   active: boolean;
   createdAt: string;
+}
+
+export function getPlanCompletionDays(
+  plan?: { completionDays?: number | null } | null
+): number {
+  const raw = plan?.completionDays;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_PLAN_COMPLETION_DAYS;
+  }
+  const rounded = Math.round(raw);
+  if (rounded < MIN_PLAN_COMPLETION_DAYS) return MIN_PLAN_COMPLETION_DAYS;
+  if (rounded > MAX_PLAN_COMPLETION_DAYS) return MAX_PLAN_COMPLETION_DAYS;
+  return rounded;
 }
 
 export function getPlanType(plan?: { planType?: MaintenancePlanType } | null): MaintenancePlanType {
@@ -768,3 +799,169 @@ export interface CompanySettings {
   taxCode?: string;
   publicBaseUrl?: string; // Địa chỉ chính thức của ứng dụng cho link chia sẻ
 }
+
+// === ĐỒNG BỘ TỔNG HỢP SANG WEB KT-CSVC ===
+export type KtSummaryMetricKey =
+  | 'dangMo'
+  | 'quaHan'
+  | 'choDuyet'
+  | 'khan'
+  | 'hoanThanh30Ngay'
+  | 'taoMoi7Ngay'
+  | 'baoDuongKyNay'
+  | 'anToanKyNay'
+  | 'openJobs';
+
+export type KtSummaryMetricsConfig = Record<KtSummaryMetricKey, boolean>;
+
+export const DEFAULT_KT_SUMMARY_METRICS: KtSummaryMetricsConfig = {
+  dangMo: true,
+  quaHan: true,
+  choDuyet: true,
+  khan: true,
+  hoanThanh30Ngay: true,
+  taoMoi7Ngay: true,
+  baoDuongKyNay: true,
+  anToanKyNay: true,
+  openJobs: true,
+};
+
+export const KT_SUMMARY_METRIC_ITEMS: Array<{
+  key: KtSummaryMetricKey;
+  label: string;
+  description: string;
+}> = [
+  { key: 'dangMo', label: 'Việc đang mở', description: 'Tổng việc chưa Hoàn thành / Đã đóng' },
+  { key: 'quaHan', label: 'Quá hạn', description: 'Việc đang mở có hạn trước hôm nay' },
+  { key: 'choDuyet', label: 'Chờ duyệt', description: 'Việc đang chờ duyệt nghiệm thu' },
+  { key: 'khan', label: 'Khẩn', description: 'Việc ưu tiên Khẩn cấp đang mở' },
+  { key: 'hoanThanh30Ngay', label: 'Hoàn thành 30 ngày', description: 'Số việc hoàn thành trong 30 ngày qua' },
+  { key: 'taoMoi7Ngay', label: 'Việc mới 7 ngày', description: 'Số việc tạo mới trong 7 ngày qua' },
+  { key: 'baoDuongKyNay', label: 'Bảo dưỡng kỳ này', description: 'Trạng thái & tiến độ bảo dưỡng định kỳ' },
+  { key: 'anToanKyNay', label: 'An toàn kỳ này', description: 'Trạng thái & cảnh báo an toàn định kỳ' },
+  { key: 'openJobs', label: 'Danh sách việc đang mở', description: 'Tối đa 10 việc đang mở mới nhất của cơ sở' },
+];
+
+export interface AdminKtSummaryConfig {
+  summaryDocId?: string;
+  enabledMetrics?: Partial<KtSummaryMetricsConfig>;
+  lastSyncedAt?: string;
+  lastSyncedAtText?: string;
+  lastContentHash?: string;
+  updatedAt?: string;
+}
+
+export type KtSummaryCardTone = 'ok' | 'warn' | 'bad' | 'neutral';
+
+export interface KtSummaryCard {
+  key: string;
+  label: string;
+  value: number | string;
+  tone: KtSummaryCardTone;
+}
+
+export interface KtSummaryCounts {
+  moi: number;
+  dangXuLy: number;
+  choVatTu: number;
+  choDuyet: number;
+  hoanThanh: number;
+  daDong: number;
+  dangMo: number;
+  quaHan: number;
+  khan: number;
+  hoanThanh30Ngay: number;
+  taoMoi7Ngay: number;
+}
+
+export type KtPpmCycleState =
+  | 'Chưa sinh việc'
+  | 'Đang làm'
+  | 'Chờ duyệt'
+  | 'Đã duyệt'
+  | 'Quá hạn';
+
+export interface KtPpmUnifiedStatus {
+  tenKeHoach: string;
+  hanKeTiep: string;
+  trangThaiKy: KtPpmCycleState;
+  tienDo: string | null;
+  soMucKhongDat: number;
+  coMucKhanCap: boolean;
+}
+
+export type KtPpmMaintenanceStatus = KtPpmUnifiedStatus;
+export type KtPpmSafetyStatus = KtPpmUnifiedStatus;
+
+export interface KtOpenJobItem {
+  id: string;
+  title: string;
+  status: string;
+  priority: WorkOrderPriority;
+  dueDate: string | null;
+  overdue: boolean;
+}
+
+export interface KtSummaryViecItem {
+  id: string;
+  ma: string;
+  tieuDe: string;
+  uuTien: 'khẩn cấp' | 'cao' | 'trung bình' | 'thấp';
+  trangThai: string;
+  nguoiPhuTrach: string;
+  ngayTao: string;
+  han: string | null;
+  ngayXong: string | null;
+}
+
+export interface KtSiteSummary {
+  siteCode: string;
+  locationId: string;
+  locationName: string;
+  // Trường v1 giữ nguyên
+  counts: KtSummaryCounts;
+  ppm: {
+    baoDuong: KtPpmUnifiedStatus | null;
+    anToan: KtPpmUnifiedStatus | null;
+  };
+  cards: KtSummaryCard[];
+  openJobs: KtOpenJobItem[];
+  // Trường mở rộng v2 cho VHMN
+  dangMo: number;
+  quaHan: number;
+  choVatTu: number;
+  choDuyet: number;
+  xongTrongThang: number;
+  viec: KtSummaryViecItem[];
+  baoDuong: KtPpmUnifiedStatus | null;
+  anToan: KtPpmUnifiedStatus | null;
+}
+
+export interface KtPpmStatusCounters {
+  chuaSinhViec: number;
+  dangLam: number;
+  choDuyet: number;
+  daDuyet: number;
+  quaHan: number;
+  tongSite: number;
+}
+
+export interface KtSummaryDocument {
+  schemaVersion: 2;
+  dataAt: string;
+  generatedAt: string;
+  generatedAtText: string;
+  sites: Record<string, KtSiteSummary>;
+  total: {
+    counts: KtSummaryCounts;
+    ppm: {
+      baoDuong: KtPpmStatusCounters;
+      anToan: KtPpmStatusCounters & {
+        soMucKhongDat: number;
+        soSiteCoMucKhanCap: number;
+      };
+    };
+    cards: KtSummaryCard[];
+  };
+}
+

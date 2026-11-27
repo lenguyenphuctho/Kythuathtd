@@ -550,7 +550,9 @@ export async function uploadWorkOrderToDrive(
       55 + Math.round((uploadedPhotos / Math.max(totalPhotos, 1)) * 35)
     );
     try {
-      const { blob, mimeType } = await dataUrlToBlob(photo.dataUrl);
+      const photoSource = photo.dataUrl || photo.thumb;
+      if (!photoSource) continue;
+      const { blob, mimeType } = await dataUrlToBlob(photoSource);
       await uploadOrUpdateFile(folderId, fileName, mimeType, blob);
     } catch (err) {
       console.warn(`Could not upload photo ${fileName}:`, err);
@@ -567,7 +569,9 @@ export async function uploadWorkOrderToDrive(
       55 + Math.round((uploadedPhotos / Math.max(totalPhotos, 1)) * 35)
     );
     try {
-      const { blob, mimeType } = await dataUrlToBlob(photo.dataUrl);
+      const photoSource = photo.dataUrl || photo.thumb;
+      if (!photoSource) continue;
+      const { blob, mimeType } = await dataUrlToBlob(photoSource);
       await uploadOrUpdateFile(folderId, fileName, mimeType, blob);
     } catch (err) {
       console.warn(`Could not upload photo ${fileName}:`, err);

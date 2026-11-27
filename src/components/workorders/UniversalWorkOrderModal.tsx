@@ -49,6 +49,11 @@ import { doc, addDoc, updateDoc, collection } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../services/firebase';
 import { getFriendlyErrorMessage } from '../../utils/formatters';
 import { triggerPushNotification } from '../../services/pushNotificationService';
+import {
+  generateNextWorkOrderCode,
+  WorkOrderCodeGenerationError,
+  WORK_ORDER_CODE_ERROR_MESSAGE,
+} from '../../services/workOrderCodeService';
 
 export interface UniversalWorkOrderModalProps {
   isOpen: boolean;
@@ -586,9 +591,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       }
 
       // 5. CASE B: Create Brand New Work Order
-      const year = new Date().getFullYear();
-      const random = Math.floor(1000 + Math.random() * 9000);
-      const code = `CV-${year}-${random}`;
+      const code = await generateNextWorkOrderCode('CV', new Date());
 
       const newOrderData: Record<string, any> = {
         code,
@@ -687,8 +690,13 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       onClose();
     } catch (err: any) {
       console.error('Error creating/assigning work order:', err);
-      handleFirestoreError(err, OperationType.CREATE, 'workOrders');
-      onError(getFriendlyErrorMessage(err, 'Lỗi tạo công việc'));
+      if (err instanceof WorkOrderCodeGenerationError) {
+        handleFirestoreError(err.cause || err, OperationType.WRITE, 'workOrderCounters');
+        onError(WORK_ORDER_CODE_ERROR_MESSAGE);
+      } else {
+        handleFirestoreError(err, OperationType.CREATE, 'workOrders');
+        onError(getFriendlyErrorMessage(err, 'Lỗi tạo công việc'));
+      }
     } finally {
       setIsSubmitting(false);
     }

@@ -18,12 +18,20 @@ import {
   ElectricalCheck,
   LocationItem,
   UserProfile,
+  WorkOrderHistory,
+  SAFETY_SEVERITY_LEVELS,
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
   getDisplayStatus,
+  isWorkOrderCompleted,
 } from '../types';
 import { loadAndRegisterVietnameseFonts } from './vietnameseFonts';
 import { formatVND, formatDate, formatDateTime } from './formatters';
+import {
+  computeTemplateChecklistStats,
+  getChecklistItemKeys,
+  getTemplateChecklistMap,
+} from './checklistUtils';
 
 export interface ColumnDefinition {
   header: string;
@@ -54,6 +62,8 @@ export interface WorkOrderSlipOptions {
   videos?: WorkOrderVideo[];
   checklist?: ChecklistResultItem[];
   technicianName?: string;
+  planFrequencyLabel?: string;
+  history?: WorkOrderHistory[];
 }
 
 export interface FullBackupOptions {
@@ -85,6 +95,44 @@ function getColumnLetter(colIndex: number): string {
     colIndex = Math.floor((colIndex - temp - 1) / 26);
   }
   return letter;
+}
+
+/**
+ * Nhận biết điện thoại / máy tính bảng:
+ * Android, iPhone, iPad, iPod, hoặc Mac/iPadOS có maxTouchPoints > 1.
+ */
+export function isMobileOrTabletDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (/android|iphone|ipad|ipod/.test(ua)) {
+    return true;
+  }
+  const isMacLike = /macintosh|mac os x/.test(ua) || (navigator.platform || '') === 'MacIntel';
+  if (isMacLike && (navigator.maxTouchPoints || 0) > 1) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Vẽ ngôi sao 5 cánh vector sắc nét (thay cho glyph ★ vốn không có trong BeVietnamPro.ttf)
+ */
+function drawVectorStar(doc: jsPDF, cx: number, cy: number, outerR = 1.5): void {
+  const innerR = outerR * 0.42;
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i < 10; i++) {
+    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    const r = i % 2 === 0 ? outerR : innerR;
+    pts.push([cx + r * Math.cos(angle), cy + r * Math.sin(angle)]);
+  }
+  const relLines: Array<[number, number]> = [];
+  for (let i = 1; i < pts.length; i++) {
+    relLines.push([pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]]);
+  }
+  doc.saveGraphicsState();
+  doc.setFillColor(217, 119, 6);
+  doc.lines(relLines, pts[0][0], pts[0][1], [1, 1], 'F', true);
+  doc.restoreGraphicsState();
 }
 
 /**
@@ -636,7 +684,17 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
     videos = [],
     checklist = [],
     technicianName = 'Chưa phân công',
+    planFrequencyLabel,
+    history = [],
   } = options;
+
+  const isChecklistSlip = Boolean(
+    Array.isArray(workOrder.checklistSnapshot) && workOrder.checklistSnapshot.length > 0
+  );
+  const isSafetySlip =
+    isChecklistSlip &&
+    (workOrder.planType === 'safety' ||
+      (!workOrder.planType && (workOrder.code || '').toUpperCase().startsWith('AT-')));
 
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -673,12 +731,14 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
     } catch {
       doc.setFont('BeVietnamPro', 'bold');
       doc.setFontSize(10);
+      doc.setTextColor(30, 41, 59);
       doc.text(compName, 15, startY + 5);
       startY += 16;
     }
   } else {
     doc.setFont('BeVietnamPro', 'bold');
     doc.setFontSize(10);
+    doc.setTextColor(30, 41, 59);
     doc.text(compName, 15, startY + 5);
     doc.setFont('BeVietnamPro', 'normal');
     doc.setFontSize(8);
@@ -694,7 +754,11 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
 
   // 2. Slip Title
   const isMaintenance = workOrder.orderType === 'maintenance' || workOrder.planId;
-  const slipTitle = isMaintenance
+  const slipTitle = isChecklistSlip
+    ? isSafetySlip
+      ? 'PHIẾU KIỂM TRA AN TOÀN ĐỊNH KỲ'
+      : 'PHIẾU BẢO DƯỠNG & KIỂM TRA ĐỊNH KỲ'
+    : isMaintenance
     ? 'PHIẾU BẢO DƯỠNG & KIỂM TRA ĐỊNH KỲ'
     : 'PHIẾU CÔNG VIỆC KỸ THUẬT & SỬA CHỮA';
 
@@ -722,62 +786,209 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       ? 'Trung bình'
       : 'Thấp';
 
-  const infoRows = [
-    [
-      { content: 'Tiêu đề công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: workOrder.title, colSpan: 3 },
-    ],
-    [
-      { content: 'Mã công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: workOrder.code },
-      { content: 'Mức độ ưu tiên:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: priorityText },
-    ],
-    [
-      { content: 'Trạng thái hiện tại:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: getDisplayStatus(workOrder.status) },
-      { content: 'KTV phụ trách:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: technicianName },
-    ],
-    [
-      { content: 'Khu vực / Vị trí:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: locationName },
-      { content: 'Thiết bị liên quan:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: equipmentName },
-    ],
-    [
-      { content: 'Ngày lập phiếu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: formatDate(workOrder.createdAt) },
-      { content: 'Hạn hoàn thành:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: workOrder.dueDate ? formatDate(workOrder.dueDate) : '-' },
-    ],
-    [
-      { content: 'Người yêu cầu / Báo sự cố:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: workOrder.requesterName || 'Nội bộ kỹ thuật' },
-      { content: 'Ngày hoàn tất:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-      { content: workOrder.completedAt ? formatDate(workOrder.completedAt) : '-' },
-    ],
-  ];
+  if (isChecklistSlip) {
+    const assigneeDisplay =
+      technicianName && technicianName !== 'Chưa phân công'
+        ? technicianName
+        : getWorkOrderAssigneeDisplay(workOrder);
 
-  autoTable(doc, {
-    startY,
-    body: infoRows as any,
-    theme: 'grid',
-    margin: { left: 15, right: 15 },
-    styles: {
-      font: 'BeVietnamPro',
-      fontStyle: 'normal',
-      fontSize: 8.5,
-      cellPadding: 2.2,
-      lineColor: [203, 213, 225],
-      lineWidth: 0.1,
-    },
-  });
+    const submitHistory = history.find(
+      (h) =>
+        (h.action || '').toLowerCase().includes('gửi') ||
+        (h.action || '').toLowerCase().includes('chờ duyệt')
+    );
+    const approveHistory = history.find((h) =>
+      (h.action || '').toLowerCase().includes('duyệt hoàn thành')
+    );
+
+    const summaryAny = workOrder.checklistSummary as
+      | (NonNullable<WorkOrder['checklistSummary']> & { submittedByName?: string })
+      | undefined;
+
+    const performerName =
+      (
+        workOrder.submittedByName ||
+        summaryAny?.submittedByName ||
+        submitHistory?.actorName ||
+        (assigneeDisplay !== 'Chưa phân công' ? assigneeDisplay : '') ||
+        'Chưa xác định'
+      ).trim();
+
+    const submittedAtVal =
+      workOrder.submittedAt ||
+      workOrder.checklistSummary?.submittedAt ||
+      submitHistory?.timestamp;
+    const submittedAtText = submittedAtVal ? formatDateTime(submittedAtVal) : 'Chưa gửi duyệt';
+
+    const isApprovedOrder =
+      isWorkOrderCompleted(workOrder) ||
+      Boolean(workOrder.approvedAt || workOrder.approvedByName || approveHistory);
+    const approvedAtVal =
+      workOrder.approvedAt ||
+      approveHistory?.timestamp ||
+      (isWorkOrderCompleted(workOrder)
+        ? workOrder.completedAt || workOrder.closedAt || workOrder.updatedAt
+        : undefined);
+    const approvedAtText = approvedAtVal ? formatDateTime(approvedAtVal) : 'Đã duyệt';
+    const approvedByText =
+      workOrder.approvedByName || approveHistory?.actorName || 'Quản trị viên';
+
+    const completedAtVal =
+      workOrder.completedAt ||
+      workOrder.approvedAt ||
+      workOrder.closedAt ||
+      approveHistory?.timestamp;
+    const completedAtText = completedAtVal ? formatDateTime(completedAtVal) : 'Chưa hoàn tất';
+
+    const checklistInfoRows: any[] = [
+      [
+        { content: 'Tiêu đề công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.title, colSpan: 3 },
+      ],
+      [
+        { content: 'Mã công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.code },
+        { content: 'Mức độ ưu tiên:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: priorityText },
+      ],
+      [
+        { content: 'Trạng thái hiện tại:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: getDisplayStatus(workOrder.status) },
+        { content: 'Người thực hiện:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: performerName },
+      ],
+      [
+        { content: 'Khu vực / Vị trí:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: locationName },
+        { content: 'Thiết bị liên quan:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: equipmentName },
+      ],
+      [
+        { content: 'KTV phụ trách:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: assigneeDisplay },
+        { content: 'Hạn hoàn thành:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.dueDate ? formatDate(workOrder.dueDate) : 'Không giới hạn' },
+      ],
+      [
+        { content: 'Ngày lập phiếu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: formatDate(workOrder.createdAt) },
+        { content: 'Ngày gửi duyệt:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: submittedAtText },
+      ],
+    ];
+
+    if (isApprovedOrder) {
+      checklistInfoRows.push([
+        { content: 'Ngày duyệt:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: `${approvedAtText} (${approvedByText})` },
+        { content: 'Ngày hoàn tất:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: completedAtText },
+      ]);
+    } else {
+      checklistInfoRows.push([
+        { content: 'Người yêu cầu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.requesterName || 'Hệ thống' },
+        { content: 'Ngày hoàn tất:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: completedAtText },
+      ]);
+    }
+
+    autoTable(doc, {
+      startY,
+      body: checklistInfoRows,
+      theme: 'grid',
+      rowPageBreak: 'avoid',
+      margin: { left: 15, right: 15 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'normal',
+        fontSize: 8.5,
+        cellPadding: 2.2,
+        lineColor: [203, 213, 225],
+        lineWidth: 0.1,
+        textColor: [30, 41, 59],
+      },
+      columnStyles: {
+        0: { cellWidth: 34 },
+        1: { cellWidth: 56 },
+        2: { cellWidth: 34 },
+        3: { cellWidth: 56 },
+      },
+    });
+  } else {
+    const infoRows = [
+      [
+        { content: 'Tiêu đề công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.title, colSpan: 3 },
+      ],
+      [
+        { content: 'Mã công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.code },
+        { content: 'Mức độ ưu tiên:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: priorityText },
+      ],
+      [
+        { content: 'Trạng thái hiện tại:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: getDisplayStatus(workOrder.status) },
+        { content: 'KTV phụ trách:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: technicianName },
+      ],
+      [
+        { content: 'Khu vực / Vị trí:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: locationName },
+        { content: 'Thiết bị liên quan:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: equipmentName },
+      ],
+      [
+        { content: 'Ngày lập phiếu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: formatDate(workOrder.createdAt) },
+        { content: 'Hạn hoàn thành:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.dueDate ? formatDate(workOrder.dueDate) : '-' },
+      ],
+      [
+        { content: 'Người yêu cầu / Báo sự cố:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.requesterName || 'Nội bộ kỹ thuật' },
+        { content: 'Ngày hoàn tất:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: workOrder.completedAt ? formatDate(workOrder.completedAt) : '-' },
+      ],
+    ];
+
+    autoTable(doc, {
+      startY,
+      body: infoRows as any,
+      theme: 'grid',
+      margin: { left: 15, right: 15 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'normal',
+        fontSize: 8.5,
+        cellPadding: 2.2,
+        lineColor: [203, 213, 225],
+        lineWidth: 0.1,
+      },
+    });
+  }
 
   startY = (doc as any).lastAutoTable.finalY + 6;
 
   // 4. Description section
-  if (workOrder.description) {
+  let descriptionText = workOrder.description || '';
+  if (isChecklistSlip) {
+    descriptionText = descriptionText
+      .replace(/\s*\.?\s*Chu kỳ:\s*[^.\n]*\.?/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (descriptionText && !/[.!?]$/.test(descriptionText)) {
+      descriptionText += '.';
+    }
+    if (planFrequencyLabel) {
+      descriptionText = descriptionText
+        ? `${descriptionText} Tần suất: ${planFrequencyLabel}.`
+        : `Tần suất: ${planFrequencyLabel}.`;
+    }
+  }
+
+  if (descriptionText) {
     doc.setFont('BeVietnamPro', 'bold');
     doc.setFontSize(9);
     doc.setTextColor(30, 41, 59);
@@ -786,8 +997,9 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
 
     autoTable(doc, {
       startY,
-      body: [[workOrder.description]],
+      body: [[descriptionText]],
       theme: 'grid',
+      rowPageBreak: 'avoid',
       margin: { left: 15, right: 15 },
       styles: {
         font: 'BeVietnamPro',
@@ -796,14 +1008,213 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
         cellPadding: 3,
         fillColor: [248, 250, 252],
         lineColor: [226, 232, 240],
+        textColor: [30, 41, 59],
       },
     });
 
     startY = (doc as any).lastAutoTable.finalY + 6;
   }
 
-  // 5. Checklist Table (for maintenance)
-  if (checklist.length > 0) {
+  // 5. Checklist Table
+  if (isChecklistSlip) {
+    const snapshot = workOrder.checklistSnapshot || [];
+    const itemKeys = getChecklistItemKeys(snapshot);
+    const resultsMap = getTemplateChecklistMap(workOrder);
+    const stats = computeTemplateChecklistStats(workOrder);
+
+    if (startY > pageHeight - 40) {
+      doc.addPage();
+      startY = 20;
+    }
+
+    doc.setFont('BeVietnamPro', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(30, 41, 59);
+    doc.text(
+      isSafetySlip
+        ? 'Nội dung kiểm tra an toàn định kỳ:'
+        : 'Nội dung kiểm tra & Checklist bảo dưỡng:',
+      15,
+      startY
+    );
+    startY += 4;
+
+    const bodyRows: any[] = [];
+    const rowMeta: Record<
+      number,
+      { isGroupHeader: boolean; isKey: boolean; status: 'pass' | 'fail' | 'pending' }
+    > = {};
+
+    let currentGroupKey: string | null = null;
+    snapshot.forEach((item, flatIdx) => {
+      const secCode = (item.sectionCode || '').trim();
+      const secTitle = (item.sectionTitle || '').trim();
+      const groupKey = `${secCode}::${secTitle}`;
+
+      if ((secCode || secTitle) && groupKey !== currentGroupKey) {
+        currentGroupKey = groupKey;
+        let groupHeading = secTitle || secCode;
+        if (secCode && secTitle && !secTitle.toLowerCase().startsWith(secCode.toLowerCase())) {
+          groupHeading = `${secCode}. ${secTitle}`;
+        }
+        rowMeta[bodyRows.length] = { isGroupHeader: true, isKey: false, status: 'pending' };
+        bodyRows.push([
+          {
+            content: groupHeading,
+            colSpan: 4,
+            styles: {
+              font: 'BeVietnamPro',
+              fontStyle: 'bold',
+              fillColor: [226, 232, 240],
+              textColor: [15, 23, 42],
+              halign: 'left',
+              cellPadding: { top: 2.3, right: 2.5, bottom: 2.3, left: 2.5 },
+            },
+          },
+        ]);
+      }
+
+      const key = itemKeys[flatIdx];
+      const entry = resultsMap[key];
+      const status: 'pass' | 'fail' | 'pending' =
+        entry?.result === 'pass' ? 'pass' : entry?.result === 'fail' ? 'fail' : 'pending';
+      const resultText =
+        status === 'pass' ? 'ĐẠT' : status === 'fail' ? 'KHÔNG ĐẠT' : 'Chưa đánh giá';
+
+      const noteParts: string[] = [];
+      if (status === 'fail') {
+        if (isSafetySlip && entry?.severity) {
+          const sevDef = SAFETY_SEVERITY_LEVELS[entry.severity];
+          noteParts.push(sevDef ? `${entry.severity} (${sevDef.label})` : entry.severity);
+        }
+        if (entry?.reason?.trim()) {
+          noteParts.push(entry.reason.trim());
+        }
+      }
+      if (entry?.note?.trim()) {
+        noteParts.push(entry.note.trim());
+      }
+      if (entry?.value?.trim()) {
+        noteParts.push(`Giá trị đo: ${entry.value.trim()}`);
+      }
+
+      rowMeta[bodyRows.length] = {
+        isGroupHeader: false,
+        isKey: Boolean(item.isKey),
+        status,
+      };
+      bodyRows.push([
+        String(flatIdx + 1),
+        item.name || '-',
+        resultText,
+        noteParts.length > 0 ? noteParts.join(' • ') : '-',
+      ]);
+    });
+
+    autoTable(doc, {
+      startY,
+      head: [['STT', 'Hạng mục', 'Kết quả', 'Ghi chú kỹ thuật']],
+      body: bodyRows,
+      theme: 'grid',
+      showHead: 'everyPage',
+      rowPageBreak: 'avoid',
+      margin: { top: 15, left: 15, right: 15, bottom: 16 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'normal',
+        fontSize: 8,
+        cellPadding: { top: 2, right: 2, bottom: 2, left: 2 },
+        textColor: [30, 41, 59],
+        lineColor: [203, 213, 225],
+        lineWidth: 0.15,
+        overflow: 'linebreak',
+        valign: 'middle',
+      },
+      headStyles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'bold',
+        fontSize: 8,
+        fillColor: isSafetySlip ? [5, 150, 105] : [37, 99, 235],
+        textColor: [255, 255, 255],
+        halign: 'center',
+        valign: 'middle',
+        overflow: 'visible',
+        cellPadding: { top: 2.4, right: 1.5, bottom: 2.4, left: 1.5 },
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 12 },
+        1: { halign: 'left', cellWidth: 92 },
+        2: { halign: 'center', cellWidth: 26 },
+        3: { halign: 'left', cellWidth: 50 },
+      },
+      didParseCell: (data) => {
+        data.cell.styles.font = 'BeVietnamPro';
+        if (data.section !== 'body') return;
+        const meta = rowMeta[data.row.index];
+        if (!meta || meta.isGroupHeader) return;
+
+        if (data.column.index === 1 && meta.isKey) {
+          data.cell.styles.cellPadding = { top: 2, right: 2, bottom: 2, left: 6.5 };
+          data.cell.styles.fontStyle = 'bold';
+        }
+        if (data.column.index === 2) {
+          if (meta.status === 'fail') {
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.textColor = [220, 38, 38];
+            data.cell.styles.fillColor = [254, 242, 242];
+          } else if (meta.status === 'pass') {
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.textColor = [5, 150, 105];
+          } else {
+            data.cell.styles.textColor = [100, 116, 139];
+          }
+        }
+      },
+      didDrawCell: (data) => {
+        if (data.section === 'body' && data.column.index === 1) {
+          const meta = rowMeta[data.row.index];
+          if (meta && !meta.isGroupHeader && meta.isKey) {
+            drawVectorStar(doc, data.cell.x + 3.4, data.cell.y + data.cell.height / 2, 1.45);
+          }
+        }
+      },
+    });
+
+    startY = (doc as any).lastAutoTable.finalY + 3;
+
+    // Dòng TỔNG KẾT ngay sau bảng checklist
+    const hasKeyFail = snapshot.some(
+      (item, idx) => Boolean(item.isKey) && resultsMap[itemKeys[idx]]?.result === 'fail'
+    );
+    const summaryText = isSafetySlip
+      ? `TỔNG KẾT: Đạt ${stats.passCount}/${stats.total} • Không đạt ${stats.failCount} • Hạng mục KC: ${
+          stats.hasKC ? 'có' : 'không'
+        }`
+      : `TỔNG KẾT: Đạt ${stats.passCount}/${stats.total} • Không đạt ${stats.failCount} • Hạng mục quan trọng không đạt: ${
+          hasKeyFail ? 'có' : 'không'
+        }`;
+
+    const hasAlert = stats.failCount > 0 || (isSafetySlip ? stats.hasKC : hasKeyFail);
+    autoTable(doc, {
+      startY,
+      body: [[summaryText]],
+      theme: 'grid',
+      rowPageBreak: 'avoid',
+      margin: { left: 15, right: 15 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'bold',
+        fontSize: 8.5,
+        cellPadding: 2.6,
+        fillColor: hasAlert ? [254, 242, 242] : [236, 253, 245],
+        textColor: hasAlert ? [185, 28, 28] : [4, 120, 87],
+        lineColor: hasAlert ? [252, 165, 165] : [167, 243, 208],
+        lineWidth: 0.2,
+      },
+    });
+
+    startY = (doc as any).lastAutoTable.finalY + 6;
+  } else if (checklist.length > 0) {
     doc.setFont('BeVietnamPro', 'bold');
     doc.setFontSize(9);
     doc.setTextColor(30, 41, 59);
@@ -878,12 +1289,12 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       formatVND(totalMaterialCost),
     ]);
 
-
     autoTable(doc, {
       startY,
       head: [matHeaders],
       body: matRows,
       theme: 'grid',
+      rowPageBreak: 'avoid',
       margin: { left: 15, right: 15 },
       styles: {
         font: 'BeVietnamPro',
@@ -961,6 +1372,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       head: [videoHeaders],
       body: videoRows,
       theme: 'grid',
+      rowPageBreak: 'avoid',
       margin: { left: 15, right: 15 },
       styles: {
         font: 'BeVietnamPro',
@@ -996,6 +1408,11 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
   }
 
   // 7. Cost Summary Box
+  if (startY > pageHeight - 40) {
+    doc.addPage();
+    startY = 20;
+  }
+
   const labor = workOrder.laborCost || 0;
   const external = workOrder.externalCost || 0;
   const grandTotal = totalMaterialCost + labor + external;
@@ -1023,6 +1440,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
     startY,
     body: costBoxRows as any,
     theme: 'grid',
+    rowPageBreak: 'avoid',
     margin: { left: pageWidth - 105, right: 15 },
     styles: {
       font: 'BeVietnamPro',
@@ -1034,8 +1452,8 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
 
   startY = (doc as any).lastAutoTable.finalY + 8;
 
-  // 8. Sign-off Boxes (4 Columns)
-  if (startY > pageHeight - 38) {
+  // 8. Sign-off Boxes (4 Columns) - keep all 4 together on the same page
+  if (startY > pageHeight - 46) {
     doc.addPage();
     startY = 20;
   }
@@ -1053,12 +1471,12 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
     doc.setFont('BeVietnamPro', 'bold');
     doc.setFontSize(8.5);
     doc.setTextColor(30, 41, 59);
-    doc.text(label.title, xPos, startY, { align: 'center' });
+    doc.text(label.title, xPos, startY, { align: 'center', maxWidth: signColWidth - 4 });
 
     doc.setFont('BeVietnamPro', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(148, 163, 184);
-    doc.text(label.sub, xPos, startY + 4, { align: 'center' });
+    doc.text(label.sub, xPos, startY + 4.5, { align: 'center', maxWidth: signColWidth - 4 });
   });
 
   // Page footer
@@ -1075,15 +1493,65 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
   return doc;
 }
 
-export async function exportWorkOrderSlipPdf(options: WorkOrderSlipOptions): Promise<void> {
+export type WorkOrderPdfExportResult = 'downloaded' | 'shared' | 'cancelled';
+
+export async function exportWorkOrderSlipPdf(
+  options: WorkOrderSlipOptions,
+  exportOpts?: { forceDownload?: boolean }
+): Promise<WorkOrderPdfExportResult> {
   const doc = await buildWorkOrderSlipPdfDoc(options);
   const blob = doc.output('blob');
-  await downloadOrShareFile(
-    blob,
-    `Phieu_cong_viec_${options.workOrder.code}.pdf`,
-    'application/pdf',
-    `Phiếu công việc ${options.workOrder.code}`
-  );
+  const fileName = `Phieu_${options.workOrder.code}.pdf`;
+  const title = `Phiếu công việc ${options.workOrder.code}`;
+
+  const shouldDirectDownload = Boolean(exportOpts?.forceDownload) || !isMobileOrTabletDevice();
+
+  if (shouldDirectDownload) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return 'downloaded';
+  }
+
+  // Điện thoại / máy tính bảng: mở hộp chia sẻ (Zalo, v.v.)
+  if (typeof navigator !== 'undefined' && typeof (navigator as any).share === 'function') {
+    try {
+      const file = new File([blob], fileName, { type: 'application/pdf' });
+      const canShareFiles =
+        typeof (navigator as any).canShare === 'function'
+          ? (navigator as any).canShare({ files: [file] })
+          : true;
+      if (canShareFiles) {
+        await (navigator as any).share({
+          files: [file],
+          title,
+        });
+        return 'shared';
+      }
+    } catch (shareErr: any) {
+      if (shareErr?.name === 'AbortError') {
+        return 'cancelled';
+      }
+      console.warn('Web Share failed, using direct download fallback:', shareErr);
+    }
+  }
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return 'downloaded';
 }
 
 export async function generateWorkOrderSlipPdfBlob(options: WorkOrderSlipOptions): Promise<Blob> {

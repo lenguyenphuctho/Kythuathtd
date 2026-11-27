@@ -17,16 +17,34 @@ export function formatVND(amount?: number | null): string {
 export function formatDate(dateInput?: string | Date | null): string {
   if (!dateInput) return '-';
   try {
-    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
-      const [y, m, d] = dateInput.trim().split('-');
-      return `${d.padStart(2, '0')}/${m.padStart(2, '0')}/${y}`;
+    if (typeof dateInput === 'string') {
+      const trimmed = dateInput.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        const [y, m, d] = trimmed.split('-');
+        return `${d.padStart(2, '0')}/${m.padStart(2, '0')}/${y}`;
+      }
+      // Chuỗi YYYY-MM-DDTHH:mm:ss không kèm Z hoặc offset -> lấy đúng ngày lịch
+      if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)) {
+        const [y, m, d] = trimmed.slice(0, 10).split('-');
+        return `${d.padStart(2, '0')}/${m.padStart(2, '0')}/${y}`;
+      }
     }
     const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
     if (isNaN(d.getTime())) return String(dateInput);
-    const day = String(d.getDate()).padStart(2, '0');
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const year = d.getFullYear();
-    return `${day}/${month}/${year}`;
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(d);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (year && month && day) {
+      return `${day}/${month}/${year}`;
+    }
+    const hcm = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+    return `${String(hcm.getUTCDate()).padStart(2, '0')}/${String(hcm.getUTCMonth() + 1).padStart(2, '0')}/${hcm.getUTCFullYear()}`;
   } catch {
     return String(dateInput);
   }
