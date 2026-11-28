@@ -9,6 +9,8 @@ import {
   getPlanChecklistMode,
   getPlanCompletionDays,
   isWorkOrderCompleted,
+  isStoreTerminalStatus,
+  getWorkOrderStatusLabel,
 } from '../types';
 import { collection, addDoc, updateDoc, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../services/firebase';
@@ -152,7 +154,9 @@ export function isWorkOrderOverdue(
   todayYmd: string = getTodayHoChiMinh()
 ): boolean {
   if (!wo || !wo.dueDate) return false;
-  if (isWorkOrderCompleted(wo) || wo.status === 'Chờ duyệt') return false;
+  if (isWorkOrderCompleted(wo) || isStoreTerminalStatus(wo.status) || wo.status === 'Chờ duyệt') {
+    return false;
+  }
   const dueYmd = getWorkOrderDueYmd(wo.dueDate);
   if (!dueYmd) return false;
   return dueYmd < todayYmd;
@@ -250,7 +254,9 @@ export function getPlanExecutionStatus(
     const overdueOrders = openOrders
       .filter((wo) => isWorkOrderOverdue(wo, todayYmd))
       .sort((a, b) =>
-        getWorkOrderDueYmd(a.dueDate).localeCompare(getWorkOrderDueYmd(b.dueDate))
+        (getWorkOrderDueYmd(a.dueDate) || '9999-12-31').localeCompare(
+          getWorkOrderDueYmd(b.dueDate) || '9999-12-31'
+        )
       );
 
     if (overdueOrders.length > 0) {
@@ -264,13 +270,15 @@ export function getPlanExecutionStatus(
     const activeNonPending = openOrders
       .filter((wo) => wo.status !== 'Chờ duyệt')
       .sort((a, b) =>
-        getWorkOrderDueYmd(a.dueDate).localeCompare(getWorkOrderDueYmd(b.dueDate))
+        (getWorkOrderDueYmd(a.dueDate) || '9999-12-31').localeCompare(
+          getWorkOrderDueYmd(b.dueDate) || '9999-12-31'
+        )
       );
 
     if (activeNonPending.length === 0) {
       return {
         status: 'pending_approval',
-        label: 'Chờ duyệt',
+        label: getWorkOrderStatusLabel('Chờ duyệt'),
         badgeClass: 'bg-orange-100 text-orange-800 border-orange-300 font-bold',
       };
     }

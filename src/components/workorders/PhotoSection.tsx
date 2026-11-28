@@ -67,8 +67,12 @@ export const PhotoSection: React.FC<PhotoSectionProps> = ({
     }
   }, []);
 
-  const beforePhotos = photos.filter((p) => p.kind === 'before');
-  const afterPhotos = photos.filter((p) => p.kind === 'after');
+  const beforePhotos = photos.filter(
+    (p) => p.kind !== 'checklist' && (p.kind === 'before' || (!p.kind && p.phase === 'before'))
+  );
+  const afterPhotos = photos.filter(
+    (p) => p.kind !== 'checklist' && (p.kind === 'after' || (!p.kind && p.phase === 'after'))
+  );
 
   /**
    * Kích hoạt chụp ảnh trực tiếp từ Camera
@@ -623,11 +627,15 @@ export const PhotoSection: React.FC<PhotoSectionProps> = ({
               <div className="flex items-center gap-2">
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    previewPhoto.kind === 'before' ? 'bg-amber-400' : 'bg-emerald-400'
+                    previewPhoto.kind === 'before' || previewPhoto.phase === 'before'
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
                   }`}
                 />
                 <span className="font-black tracking-wide">
-                  {previewPhoto.kind === 'before' ? 'ẢNH TRƯỚC XỬ LÝ' : 'ẢNH SAU HOÀN THÀNH'}
+                  {previewPhoto.kind === 'before' || previewPhoto.phase === 'before'
+                    ? 'ẢNH TRƯỚC XỬ LÝ'
+                    : 'ẢNH SAU HOÀN THÀNH'}
                 </span>
                 <span className="text-slate-400 hidden sm:inline">
                   • {previewPhoto.takenByName} • {formatRelativeTime(previewPhoto.takenAt)}
@@ -692,7 +700,9 @@ export const PhotoSection: React.FC<PhotoSectionProps> = ({
               <div>
                 <h4 className="text-sm font-black text-slate-900">Xác nhận xóa ảnh</h4>
                 <p className="text-[11px] text-slate-500">
-                  {photoToDelete.kind === 'before' ? 'Ảnh trước xử lý' : 'Ảnh sau hoàn thành'}
+                  {photoToDelete.kind === 'before' || photoToDelete.phase === 'before'
+                    ? 'Ảnh trước xử lý'
+                    : 'Ảnh sau hoàn thành'}
                 </p>
               </div>
             </div>

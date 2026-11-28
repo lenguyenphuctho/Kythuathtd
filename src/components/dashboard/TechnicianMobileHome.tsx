@@ -24,6 +24,7 @@ import {
   InventoryItem,
   isWorkOrderAssignedTo,
   isWorkOrderCompleted,
+  isStoreNonTechStatus,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
@@ -122,9 +123,11 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
 
   const todayStr = getTodayHoChiMinh();
 
-  // 1. My assigned work orders (single, multiple or team)
+  // 1. My assigned work orders (single, multiple or team) — exclude store-only & stopped statuses
   const myWorkOrders = useMemo(() => {
-    return workOrders.filter((w) => isWorkOrderAssignedTo(w, userProfile?.uid));
+    return workOrders.filter(
+      (w) => !isStoreNonTechStatus(w.status) && isWorkOrderAssignedTo(w, userProfile?.uid)
+    );
   }, [workOrders, userProfile?.uid]);
 
   // 1b. Unacknowledged tasks assigned to this technician (Requirement 2)
@@ -598,7 +601,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
             </div>
             <div className="text-left leading-tight">
               <span className="block text-[13px] font-black">Hoàn thành việc</span>
-              <span className="text-[10px] text-indigo-100 font-normal">Chuyển chờ duyệt</span>
+              <span className="text-[10px] text-indigo-100 font-normal">Chuyển chờ nghiệm thu</span>
             </div>
           </button>
         </div>

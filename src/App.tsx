@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginView } from './components/auth/LoginView';
 import { Navbar } from './components/common/Navbar';
@@ -8,11 +8,11 @@ import { ToastContainer, ToastMessage, ToastType } from './components/common/Toa
 import { DashboardView } from './components/dashboard/DashboardView';
 import { WorkOrderList } from './components/workorders/WorkOrderList';
 import { EquipmentView } from './components/equipment/EquipmentView';
+import { ToolKitsView } from './components/toolkits/ToolKitsView';
 import { LocationView } from './components/locations/LocationView';
 import { InventoryView } from './components/inventory/InventoryView';
 import { MaintenanceView } from './components/maintenance/MaintenanceView';
 import { CostsView } from './components/costs/CostsView';
-import { ElectricalView } from './components/electrical/ElectricalView';
 import { ReportsView } from './components/reports/ReportsView';
 import { UserManagementView } from './components/users/UserManagementView';
 import { SettingsView } from './components/settings/SettingsView';
@@ -30,6 +30,7 @@ import { AppUpdateBanner } from './components/common/AppUpdateBanner';
 import { PendingApprovalView } from './components/auth/PendingApprovalView';
 import { NotificationPromptBanner } from './components/notifications/NotificationPromptBanner';
 import { NotificationSettingsModal } from './components/notifications/NotificationSettingsModal';
+import { StoreStaffPortalView, StoreStaffSection } from './components/workorders/StoreStaffPortalView';
 import {
   WorkOrder,
   LocationItem,
@@ -52,8 +53,13 @@ import {
   AdminKtSummaryConfig,
   isWorkOrderCompleted,
   getEffectiveTechnicians,
+  isStoreNonTechStatus,
 } from './types';
 import { checkAndGenerateMaintenanceWorkOrders } from './utils/maintenanceUtils';
+import {
+  countStandardWorkOrders,
+  getRequesterWorkOrderSummary,
+} from './utils/checklistUtils';
 import {
   subscribeAdminKtSummaryConfig,
   syncKtSummaryIfNeeded,
@@ -86,14 +92,18 @@ function MainApp() {
     isAdmin,
     isTechnician,
     isRequester,
+    isStoreStaff,
     isViewer,
     isPendingApproval,
     userLocationIds,
+    staffLocationId,
     recheckApproval,
     logout,
   } = useAuth();
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [staffActiveSection, setStaffActiveSection] = useState<StoreStaffSection>('create');
+  const [inspectedStaffOrder, setInspectedStaffOrder] = useState<WorkOrder | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Database Connection Error & Write-Lock State (Requirement 2 & 3)
@@ -184,6 +194,13 @@ function MainApp() {
   const [isTechSelfCreateOpen, setIsTechSelfCreateOpen] = useState<boolean>(false);
   const [workOrderInitialStatus, setWorkOrderInitialStatus] = useState<string>('all');
 
+  // Khi rời trang "Quản lý công việc", đặt lại bộ lọc khởi tạo về mặc định ('all')
+  useEffect(() => {
+    if (activeTab !== 'workorders') {
+      setWorkOrderInitialStatus('all');
+    }
+  }, [activeTab]);
+
   // Mobile detection for technician view
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
@@ -254,17 +271,133 @@ function MainApp() {
 
   const deepLinkCheckingRef = useRef<string | null>(null);
 
+  const [pendingToolKitsRoute, setPendingToolKitsRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const url = new URL(window.location.href);
+    return (
+      /^\/toolkits(\/|$)/i.test(url.pathname) ||
+      /^#\/?toolkits(\/|$|\?)/i.test(url.hash) ||
+      url.searchParams.get('tab')?.toLowerCase() === 'toolkits'
+    );
+  });
+
+  const [toolKitsInitialSubTab, setToolKitsInitialSubTab] = useState<'personal' | 'shared' | 'checks'>(() => {
+    if (typeof window === 'undefined') return 'personal';
+    const url = new URL(window.location.href);
+    const sub = url.searchParams.get('sub')?.toLowerCase();
+    if (sub === 'shared') return 'shared';
+    if (sub === 'checks') return 'checks';
+    return 'personal';
+  });
+  const [hasToolKitCheckAlert, setHasToolKitCheckAlert] = useState(false);
+
   // Strip ?cv and ?orderId from URL immediately on mount (even before login)
+  // và chuyển hướng đường dẫn cũ của trang Hệ thống điện (/electrical, #electrical, ?tab=electrical) về Tổng quan
   useEffect(() => {
     if (typeof window === 'undefined' || !window.history?.replaceState) return;
     const url = new URL(window.location.href);
+    let changed = false;
+
     if (url.searchParams.has('cv') || url.searchParams.has('orderId')) {
       url.searchParams.delete('cv');
       url.searchParams.delete('orderId');
+      changed = true;
+    }
+
+    const isLegacyElectricalPath = /^\/electrical(\/|$)/i.test(url.pathname);
+    const isLegacyElectricalHash = /^#\/?electrical(\/|$|\?)/i.test(url.hash);
+    const isLegacyElectricalTab = url.searchParams.get('tab')?.toLowerCase() === 'electrical';
+    if (isLegacyElectricalPath || isLegacyElectricalHash || isLegacyElectricalTab) {
+      if (isLegacyElectricalPath) url.pathname = '/';
+      if (isLegacyElectricalHash) url.hash = '';
+      if (isLegacyElectricalTab) url.searchParams.delete('tab');
+      setActiveTab('dashboard');
+      changed = true;
+    }
+
+    const isToolKitsPath = /^\/toolkits(\/|$)/i.test(url.pathname);
+    const isToolKitsHash = /^#\/?toolkits(\/|$|\?)/i.test(url.hash);
+    const isToolKitsTab = url.searchParams.get('tab')?.toLowerCase() === 'toolkits';
+    const subParam = url.searchParams.get('sub')?.toLowerCase();
+    if (isToolKitsPath || isToolKitsHash || isToolKitsTab) {
+      if (isToolKitsPath) url.pathname = '/';
+      if (isToolKitsHash) url.hash = '';
+      if (isToolKitsTab) url.searchParams.delete('tab');
+      if (url.searchParams.has('sub')) {
+        if (subParam === 'shared') {
+          setToolKitsInitialSubTab('shared');
+        } else if (subParam === 'checks') {
+          setToolKitsInitialSubTab('checks');
+        }
+        url.searchParams.delete('sub');
+      }
+      setPendingToolKitsRoute(true);
+      changed = true;
+    }
+
+    if (changed) {
       const cleanUrl = url.pathname + (url.search ? url.search : '') + url.hash;
       window.history.replaceState({}, '', cleanUrl);
     }
   }, []);
+
+  // Xử lý truy cập trực tiếp bằng đường dẫn tới Đồ nghề & Thiết bị (chỉ cho phép admin & technician)
+  useEffect(() => {
+    if (authLoading || !currentUser || !userProfile) return;
+    if (!pendingToolKitsRoute) return;
+
+    if (isAdmin || isTechnician) {
+      setActiveTab('toolkits');
+    } else {
+      setActiveTab('dashboard');
+    }
+    setPendingToolKitsRoute(false);
+  }, [authLoading, currentUser, userProfile, pendingToolKitsRoute, isAdmin, isTechnician]);
+
+  // Chặn nếu người dùng tự sửa hash thành #toolkits trên thanh địa chỉ
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleHashOrPop = () => {
+      const url = new URL(window.location.href);
+      const hitsToolkits =
+        /^\/toolkits(\/|$)/i.test(url.pathname) ||
+        /^#\/?toolkits(\/|$|\?)/i.test(url.hash) ||
+        url.searchParams.get('tab')?.toLowerCase() === 'toolkits';
+      if (!hitsToolkits) return;
+      const subParam = url.searchParams.get('sub')?.toLowerCase();
+      if (window.history?.replaceState) {
+        url.pathname = '/';
+        url.hash = '';
+        url.searchParams.delete('tab');
+        url.searchParams.delete('sub');
+        window.history.replaceState({}, '', url.pathname + (url.search || ''));
+      }
+      if (isAdmin || isTechnician) {
+        if (subParam === 'shared') {
+          setToolKitsInitialSubTab('shared');
+        } else if (subParam === 'checks') {
+          setToolKitsInitialSubTab('checks');
+        }
+        setActiveTab('toolkits');
+      } else {
+        setActiveTab('dashboard');
+      }
+    };
+    window.addEventListener('hashchange', handleHashOrPop);
+    window.addEventListener('popstate', handleHashOrPop);
+    return () => {
+      window.removeEventListener('hashchange', handleHashOrPop);
+      window.removeEventListener('popstate', handleHashOrPop);
+    };
+  }, [isAdmin, isTechnician]);
+
+  // Block direct path / hash navigation for storeStaff
+  useEffect(() => {
+    if (!isStoreStaff || typeof window === 'undefined' || !window.history?.replaceState) return;
+    if (window.location.pathname !== '/' || window.location.hash) {
+      window.history.replaceState({}, '', '/' + (window.location.search || ''));
+    }
+  }, [isStoreStaff]);
 
   useEffect(() => {
     if (authLoading || !currentUser || !userProfile || isPendingApproval || userProfile.disabled) {
@@ -272,7 +405,7 @@ function MainApp() {
     }
 
     if (deepLinkInvalid) {
-      addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+      addToast('error', 'Bạn không có quyền xem việc này');
       sessionStorage.removeItem('pendingWorkOrderInvalid');
       sessionStorage.removeItem('pendingWorkOrderParam');
       sessionStorage.removeItem('pendingOrderId');
@@ -291,16 +424,27 @@ function MainApp() {
       setDeepLinkParam(null);
     };
 
-    const checkCanViewOrder = (wo: WorkOrder): boolean =>
-      isAdmin ||
-      isTechnician ||
-      isViewer ||
-      wo.requesterId === currentUser.uid ||
-      Boolean(
-        userLocationIds &&
-          ((wo.locationId && userLocationIds.includes(wo.locationId)) ||
-            (wo.requestingStoreId && userLocationIds.includes(wo.requestingStoreId)))
+    const checkCanViewOrder = (wo: WorkOrder): boolean => {
+      if (isStoreStaff) {
+        return wo.requesterId === currentUser.uid;
+      }
+      if (isTechnician && !isAdmin && isStoreNonTechStatus(wo.status)) {
+        return false;
+      }
+      return (
+        isAdmin ||
+        isTechnician ||
+        isViewer ||
+        wo.requesterId === currentUser.uid ||
+        Boolean(
+          userLocationIds &&
+            ((wo.locationId && userLocationIds.includes(wo.locationId)) ||
+              (wo.requestingStoreId && userLocationIds.includes(wo.requestingStoreId)))
+        )
       );
+    };
+
+    const unauthorizedMsg = 'Bạn không có quyền xem việc này';
 
     const lowerTarget = trimmedTarget.toLowerCase();
     const targetOrder = workOrders.find(
@@ -312,11 +456,16 @@ function MainApp() {
 
     if (targetOrder) {
       if (checkCanViewOrder(targetOrder)) {
-        setInspectedWorkOrder(targetOrder);
-        setActiveTab('workorders');
+        if (isStoreStaff) {
+          setInspectedStaffOrder(targetOrder);
+          setStaffActiveSection('list');
+        } else {
+          setInspectedWorkOrder(targetOrder);
+          setActiveTab('workorders');
+        }
         addToast('info', `Đang mở công việc: ${targetOrder.code}`);
       } else {
-        addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+        addToast('error', unauthorizedMsg);
       }
       clearDeepLink();
       return;
@@ -334,18 +483,23 @@ function MainApp() {
         if (snap.exists()) {
           const fetchedOrder = { id: snap.id, ...snap.data() } as WorkOrder;
           if (checkCanViewOrder(fetchedOrder)) {
-            setInspectedWorkOrder(fetchedOrder);
-            setActiveTab('workorders');
+            if (isStoreStaff) {
+              setInspectedStaffOrder(fetchedOrder);
+              setStaffActiveSection('list');
+            } else {
+              setInspectedWorkOrder(fetchedOrder);
+              setActiveTab('workorders');
+            }
             addToast('info', `Đang mở công việc: ${fetchedOrder.code}`);
           } else {
-            addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+            addToast('error', unauthorizedMsg);
           }
         } else {
-          addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+          addToast('error', unauthorizedMsg);
         }
       } catch {
         if (!cancelled) {
-          addToast('error', 'Bạn không có quyền xem việc này hoặc việc không còn tồn tại');
+          addToast('error', unauthorizedMsg);
         }
       } finally {
         if (!cancelled) {
@@ -368,6 +522,7 @@ function MainApp() {
     isPendingApproval,
     isAdmin,
     isTechnician,
+    isStoreStaff,
     isViewer,
     userLocationIds,
   ]);
@@ -410,7 +565,11 @@ function MainApp() {
       const recomputeMergedOrders = () => {
         const merged = new Map<string, WorkOrder>();
         Object.values(queryResultsMap).forEach((subMap) => {
-          subMap.forEach((val, key) => merged.set(key, val));
+          subMap.forEach((val, key) => {
+            if (!isStoreNonTechStatus(val.status)) {
+              merged.set(key, val);
+            }
+          });
         });
         const items = Array.from(merged.values());
         items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -465,6 +624,25 @@ function MainApp() {
         unsub3();
         unsub4();
       };
+    } else if (isStoreStaff) {
+      // Nhân viên cửa hàng: CHỈ chạy đúng truy vấn where('requesterId', '==', uid)
+      const qOwnRequests = query(
+        collection(db, 'workOrders'),
+        where('requesterId', '==', currentUser.uid)
+      );
+      unsubOrders = onSnapshot(
+        qOwnRequests,
+        (snap) => {
+          const items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as WorkOrder));
+          items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          setWorkOrders(items);
+          setIsLoadingData(false);
+        },
+        (err) => {
+          console.warn('StoreStaff own requests query note:', err);
+          setIsLoadingData(false);
+        }
+      );
     } else {
       // Người yêu cầu: Chạy truy vấn theo locationId (in userLocationIds) và theo requesterId (do chính mình gửi) rồi gộp kết quả
       const queryResultsMap: Record<string, Map<string, WorkOrder>> = {
@@ -563,19 +741,22 @@ function MainApp() {
       }
     );
 
-    // 4. Users (all authenticated users can read display names)
-    const unsubUsers = onSnapshot(
-      collection(db, 'users'),
-      (snap) => {
-        const items = snap.docs.map((d) => ({ uid: d.id, ...d.data() } as unknown as UserProfile));
-        setUsers(items);
-      },
-      (err) => {
-        if (auth.currentUser) {
-          handleFirestoreError(err, OperationType.GET, 'users');
+    // 4. Users (all authenticated users except storeStaff who never sees staff/technician names)
+    let unsubUsers = () => {};
+    if (!isStoreStaff) {
+      unsubUsers = onSnapshot(
+        collection(db, 'users'),
+        (snap) => {
+          const items = snap.docs.map((d) => ({ uid: d.id, ...d.data() } as unknown as UserProfile));
+          setUsers(items);
+        },
+        (err) => {
+          if (auth.currentUser) {
+            handleFirestoreError(err, OperationType.GET, 'users');
+          }
         }
-      }
-    );
+      );
+    }
 
     // 4b. Allowed Users (admin only)
     let unsubAllowedUsers = () => {};
@@ -807,7 +988,7 @@ function MainApp() {
       unsubMeterReadings();
       unsubElectricalChecks();
     };
-  }, [currentUser?.uid, isAdmin, isTechnician, isRequester, isViewer, adminViewAsTech, userProfile?.role, userLocationIds]);
+  }, [currentUser?.uid, isAdmin, isTechnician, isRequester, isStoreStaff, isViewer, adminViewAsTech, userProfile?.role, userLocationIds]);
 
   // Auto-generate maintenance work orders when nextDue <= today + 3 days
   useEffect(() => {
@@ -845,6 +1026,41 @@ function MainApp() {
 
     return () => unsub();
   }, [currentUser?.uid, userProfile?.role, isAdmin, isPendingApproval]);
+
+  // Chấm đỏ kiểm kê bộ đồ nghề hằng quý trên menu (chỉ admin & technician)
+  useEffect(() => {
+    if (!currentUser || !userProfile || isPendingApproval || (!isAdmin && !isTechnician)) {
+      setHasToolKitCheckAlert(false);
+      return;
+    }
+
+    const isEffectiveAdmin = isAdmin && !adminViewAsTech;
+    const qChecks = isEffectiveAdmin
+      ? query(collection(db, 'toolKitChecks'), where('status', '==', 'Chờ xác nhận'))
+      : query(collection(db, 'toolKitChecks'), where('technicianId', '==', currentUser.uid));
+
+    const unsub = onSnapshot(
+      qChecks,
+      (snap) => {
+        if (isEffectiveAdmin) {
+          setHasToolKitCheckAlert(!snap.empty);
+        } else {
+          setHasToolKitCheckAlert(
+            snap.docs.some((d) => {
+              const st = d.data()?.status;
+              return st === 'Chưa kiểm' || st === 'Cần làm lại';
+            })
+          );
+        }
+      },
+      (err) => {
+        console.warn('ToolKitChecks alert listener note:', err);
+        setHasToolKitCheckAlert(false);
+      }
+    );
+
+    return () => unsub();
+  }, [currentUser?.uid, userProfile?.role, isAdmin, isTechnician, adminViewAsTech, isPendingApproval]);
 
   // Tự động cập nhật tài liệu tổng hợp sang web KT-CSVC (CHỈ ADMIN, tối đa 1 lần / 10 phút, chỉ ghi khi hash khác)
   useEffect(() => {
@@ -893,6 +1109,18 @@ function MainApp() {
   useEffect(() => {
     if (!currentUser) return;
 
+    // 0. Module "Hệ thống điện & Công tơ" đã được ẩn: luôn chuyển về Tổng quan, không lỗi trắng trang
+    if (activeTab === 'electrical') {
+      setActiveTab('dashboard');
+      return;
+    }
+
+    // 0b. Đồ nghề & Thiết bị chỉ dành cho admin và kỹ thuật viên
+    if (activeTab === 'toolkits' && !isAdmin && !isTechnician) {
+      setActiveTab('dashboard');
+      return;
+    }
+
     // 1. Non-admin trying to access admin-only tabs
     if (!isAdmin && (activeTab === 'costs' || activeTab === 'users' || activeTab === 'settings')) {
       setActiveTab('dashboard');
@@ -903,28 +1131,38 @@ function MainApp() {
     if (
       isRequester &&
       (activeTab === 'equipment' ||
+        activeTab === 'toolkits' ||
         activeTab === 'locations' ||
         activeTab === 'inventory' ||
         activeTab === 'maintenance' ||
-        activeTab === 'electrical' ||
         activeTab === 'reports')
     ) {
       setActiveTab('workorders');
       return;
     }
 
-    // 3. Viewer cannot access inventory, maintenance, electrical, reports
+    // 3. Viewer cannot access inventory, maintenance, reports, toolkits
     if (
       isViewer &&
       (activeTab === 'inventory' ||
+        activeTab === 'toolkits' ||
         activeTab === 'maintenance' ||
-        activeTab === 'electrical' ||
         activeTab === 'reports')
     ) {
       setActiveTab('workorders');
       return;
     }
-  }, [currentUser, isAdmin, isRequester, isViewer, activeTab]);
+  }, [currentUser, isAdmin, isTechnician, isRequester, isViewer, activeTab]);
+
+  // Số việc cần CHT (requester) xử lý = (Chờ tôi xác nhận) + (Chờ nghiệm thu) dùng chung hàm đếm
+  const requesterActionNeededCount = useMemo(() => {
+    if (!isRequester) return 0;
+    return getRequesterWorkOrderSummary({
+      workOrders,
+      userProfile,
+      userLocationIds: userLocationIds || [],
+    }).actionNeededCount;
+  }, [isRequester, workOrders, userProfile, userLocationIds]);
 
   if (authLoading) {
     return (
@@ -1001,6 +1239,64 @@ function MainApp() {
     );
   }
 
+  // Giao diện riêng hoàn toàn cho Nhân viên cửa hàng (CHỈ có 2 mục: Tạo yêu cầu & Yêu cầu của tôi)
+  if (isStoreStaff) {
+    return (
+      <div className="min-h-[100dvh] bg-slate-100/70 text-slate-900 flex flex-col font-sans pb-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:pb-6">
+        {dbErrorMessage && (
+          <div className="bg-rose-600 text-white px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs font-bold sticky top-0 z-[60] shadow-lg">
+            <div className="flex items-center gap-2.5">
+              <AlertOctagon className="w-5 h-5 flex-shrink-0 text-white animate-bounce" />
+              <div>
+                <p className="font-black text-sm">Không kết nối được cơ sở dữ liệu: {dbErrorMessage}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleRetryConnection}
+              disabled={isRetryingConnection}
+              className="px-3.5 py-1.5 bg-white text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 shadow-sm flex-shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRetryingConnection ? 'animate-spin' : ''}`} />
+              <span>{isRetryingConnection ? 'Đang thử...' : 'Thử kết nối lại'}</span>
+            </button>
+          </div>
+        )}
+
+        <AppUpdateBanner />
+
+        <Navbar
+          onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        />
+
+        <main className="flex-1 min-w-0">
+          <StoreStaffPortalView
+            activeSection={staffActiveSection}
+            onSectionChange={setStaffActiveSection}
+            workOrders={workOrders}
+            locations={locations}
+            equipmentList={equipmentList}
+            staffLocationId={staffLocationId}
+            isLoadingData={isLoadingData}
+            isDbLocked={isDbLocked || Boolean(dbErrorMessage)}
+            inspectedOrder={inspectedStaffOrder}
+            onSelectOrder={setInspectedStaffOrder}
+            onSuccessToast={(msg) => addToast('success', msg)}
+            onErrorToast={(msg) => addToast('error', msg)}
+          />
+        </main>
+
+        <ToastContainer toasts={toasts} onDismiss={removeToast} />
+
+        <NotificationSettingsModal
+          isOpen={isNotificationSettingsOpen}
+          onClose={() => setIsNotificationSettingsOpen(false)}
+          onToast={(type, msg) => addToast(type, msg)}
+        />
+      </div>
+    );
+  }
+
   const technicians = getEffectiveTechnicians(users, allowedUsers);
   const lowStockCount = inventoryItems.filter((i) => i.active && i.qty <= i.minQty).length;
   const pendingRequestsCount = accessRequests.filter((r) => r.status === 'pending').length;
@@ -1060,6 +1356,13 @@ function MainApp() {
       <Navbar
         onSync={() => addToast('info', 'Dữ liệu đang được đồng bộ thời gian thực từ Firestore')}
         onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        isToolKitsActive={activeTab === 'toolkits'}
+        hasToolKitAlert={hasToolKitCheckAlert}
+        onOpenToolKits={
+          userProfile?.role === 'technician' || (isAdmin && adminViewAsTech)
+            ? () => setActiveTab('toolkits')
+            : undefined
+        }
       />
 
       <div className="flex-1 flex max-w-7xl w-full mx-auto">
@@ -1067,9 +1370,10 @@ function MainApp() {
         <Sidebar
           activeTab={activeTab}
           onTabChange={(tab) => setActiveTab(tab)}
-          workOrderCount={workOrders.length}
+          workOrderCount={isRequester ? requesterActionNeededCount : countStandardWorkOrders(workOrders)}
           lowStockCount={lowStockCount}
           pendingRequestsCount={pendingRequestsCount}
+          hasToolKitAlert={hasToolKitCheckAlert}
           onOpenQuickAssign={() => {
             if (!checkDbCanWrite('giao việc')) return;
             setAdminQuickAssignTarget(null);
@@ -1109,7 +1413,7 @@ function MainApp() {
                   if (targetWo) setInspectedWorkOrder(targetWo);
                   else addToast('info', 'Chưa có công việc nào đang xử lý để hoàn thành');
                 }}
-                onOpenQuickMeter={() => setActiveTab('electrical')}
+                onOpenQuickMeter={() => setActiveTab('dashboard')}
                 onNavigateToTab={(tab, subTab) => {
                   if (tab === 'maintenance' && subTab) {
                     setMaintenanceInitialSubTab(subTab as any);
@@ -1147,6 +1451,7 @@ function MainApp() {
             ) : (
               <DashboardView
                 workOrders={workOrders}
+                locations={locations}
                 equipmentList={equipmentList}
                 technicians={technicians}
                 inventoryItems={inventoryItems}
@@ -1183,7 +1488,7 @@ function MainApp() {
                 }}
                 electricalAssets={electricalAssets}
                 onNavigateToElectrical={() => {
-                  setActiveTab('electrical');
+                  setActiveTab('dashboard');
                 }}
               />
             )
@@ -1259,6 +1564,17 @@ function MainApp() {
             />
           )}
 
+          {activeTab === 'toolkits' && (isAdmin || isTechnician) && (
+            <ToolKitsView
+              technicians={technicians}
+              locations={locations}
+              adminViewAsTech={adminViewAsTech}
+              initialSubTab={toolKitsInitialSubTab}
+              onSuccessToast={(msg) => addToast('success', msg)}
+              onErrorToast={(msg) => addToast('error', msg)}
+            />
+          )}
+
           {activeTab === 'costs' && isAdmin && (
             <CostsView
               costEntries={costEntries}
@@ -1270,43 +1586,6 @@ function MainApp() {
               onSuccessToast={(msg) => addToast('success', msg)}
               onError={(msg) => addToast('error', msg)}
             />
-          )}
-
-          {activeTab === 'electrical' && !isRequester && (
-            userProfile?.role === 'technician' && !adminViewAsTech ? (
-              <div className="p-6 max-w-md mx-auto text-center mt-12 bg-white rounded-3xl border border-slate-200 shadow-sm space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
-                  <ShieldAlert className="w-6 h-6" />
-                </div>
-                <h2 className="text-lg font-black text-slate-900">Bạn không có quyền truy cập</h2>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Mục Quản lý Điện chỉ dành cho Trưởng bộ phận / Quản trị viên. Kỹ thuật viên xem các công việc bảo dưỡng thiết bị điện được giao trong tab Bảo dưỡng.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('dashboard')}
-                  className="w-full py-2.5 px-4 bg-slate-900 text-white text-xs font-bold rounded-xl hover:bg-slate-800 transition-colors"
-                >
-                  Quay về Việc của tôi
-                </button>
-              </div>
-            ) : (
-              <ElectricalView
-                assets={electricalAssets}
-                locations={locations}
-                workOrders={workOrders}
-                workOrderMaterials={allMaterials}
-                meterReadings={meterReadings}
-                electricalChecks={electricalChecks}
-                onSelectWorkOrder={(wo) => setInspectedWorkOrder(wo)}
-                onOpenCreateWorkOrder={(source, assetId) => {
-                  setQuickCreateElectricalAssetId(assetId);
-                  setQuickCreateSource(source);
-                }}
-                onSuccessToast={(msg) => addToast('success', msg)}
-                onError={(msg) => addToast('error', msg)}
-              />
-            )
           )}
 
           {activeTab === 'locations' && !isRequester && (
@@ -1382,6 +1661,8 @@ function MainApp() {
         }}
         lowStockCount={lowStockCount}
         pendingRequestsCount={pendingRequestsCount}
+        requesterWorkOrderBadgeCount={requesterActionNeededCount}
+        hasToolKitAlert={hasToolKitCheckAlert}
         onOpenCreateQuickAssign={() => {
           if (!checkDbCanWrite('giao việc')) return;
           setAdminQuickAssignTarget(null);

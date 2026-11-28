@@ -28,6 +28,8 @@ import {
   EquipmentItem,
   UserProfile,
   isWorkOrderCompleted,
+  isStoreNonTechStatus,
+  getWorkOrderAssigneeDisplay,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
@@ -128,7 +130,13 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
   // 2. Danh sách "Cần xử lý ngay" (Yêu cầu mới, Chờ duyệt, Quá hạn)
   // New requests from users (status === 'Mới' & source === 'request')
   const newRequests = useMemo(() => {
-    return workOrders.filter((w) => w.source === 'request' && (w.status === 'Mới' || !w.assigneeId));
+    return workOrders.filter(
+      (w) =>
+        w.source === 'request' &&
+        !isStoreNonTechStatus(w.status) &&
+        !isWorkOrderCompleted(w) &&
+        (w.status === 'Mới' || (!w.assigneeId && w.assigneeType !== 'team' && (!w.assigneeIds || w.assigneeIds.length === 0)))
+    );
   }, [workOrders]);
 
   // Combined urgent list
@@ -167,18 +175,18 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
         workOrderId: wo.id,
         actorId: userProfile.uid,
         actorName: userProfile.displayName,
-        action: 'Duyệt hoàn thành công việc',
-        details: `${userProfile.displayName} đã nghiệm thu và duyệt hoàn thành công việc`,
+        action: 'Nghiệm thu hoàn thành công việc',
+        details: `${userProfile.displayName} đã nghiệm thu hoàn thành công việc`,
         timestamp: now,
       });
       triggerPushNotification('approved', wo.id, {
         actorName: userProfile.displayName,
-        changes: 'đã duyệt hoàn thành công việc',
+        changes: 'đã nghiệm thu hoàn thành công việc',
       });
-      onSuccessToast(`Đã duyệt hoàn thành công việc ${wo.code}`);
+      onSuccessToast(`Đã nghiệm thu hoàn thành công việc ${wo.code}`);
     } catch (err) {
       console.error('Failed to approve order:', err);
-      onErrorToast('Không thể duyệt công việc. Vui lòng thử lại.');
+      onErrorToast('Không thể nghiệm thu công việc. Vui lòng thử lại.');
     } finally {
       setApprovingId(null);
     }
@@ -378,7 +386,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
           >
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                Chờ duyệt HT
+                Chờ nghiệm thu
               </span>
               <CheckCircle2 className="w-4 h-4 text-purple-600" />
             </div>
@@ -527,7 +535,11 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
           <div className="space-y-3">
             {urgentItems.slice(0, 10).map((wo) => {
               const isPendingApproval = wo.status === 'Chờ duyệt';
-              const isNewReq = wo.source === 'request' && (wo.status === 'Mới' || !wo.assigneeId);
+              const isNewReq =
+                wo.source === 'request' &&
+                !isStoreNonTechStatus(wo.status) &&
+                !isWorkOrderCompleted(wo) &&
+                (wo.status === 'Mới' || (!wo.assigneeId && wo.assigneeType !== 'team' && (!wo.assigneeIds || wo.assigneeIds.length === 0)));
               const isOverdue = isWorkOrderOverdue(wo, todayStr);
 
               return (
@@ -553,7 +565,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
                       <PriorityBadge priority={wo.priority} />
                       {isPendingApproval && (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-600 text-white">
-                          Chờ duyệt nghiệm thu
+                          Chờ nghiệm thu
                         </span>
                       )}
                       {isNewReq && (
@@ -587,8 +599,8 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
                   {/* Meta */}
                   <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100 flex-wrap gap-2">
                     <div>
-                      {wo.assigneeName ? (
-                        <span>Phụ trách: <strong className="text-slate-800">{wo.assigneeName}</strong></span>
+                      {wo.assigneeName || wo.assigneeType === 'team' || (wo.assigneeIds && wo.assigneeIds.length > 0) ? (
+                        <span>Phụ trách: <strong className="text-slate-800">{getWorkOrderAssigneeDisplay(wo)}</strong></span>
                       ) : (
                         <span className="text-amber-700 font-bold">Chưa giao cho ai</span>
                       )}
@@ -634,7 +646,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
                         className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-600/20 active:scale-98 touch-manipulation"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>{approvingId === wo.id ? 'Đang duyệt...' : 'DUYỆT HOÀN THÀNH NGAY'}</span>
+                        <span>{approvingId === wo.id ? 'Đang nghiệm thu...' : 'NGHIỆM THU HOÀN THÀNH'}</span>
                       </button>
                     )}
 

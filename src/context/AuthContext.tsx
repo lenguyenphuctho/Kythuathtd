@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useRef } from 'r
 import { User, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc, setDoc, updateDoc, onSnapshot } from 'firebase/firestore';
 import { auth, db, loginWithGoogle, logoutUser, testConnection } from '../services/firebase';
+import { syncPushSubscriptionMetadata } from '../services/pushNotificationService';
 import { UserProfile, UserRole, ROOT_ADMIN_EMAIL } from '../types';
 
 interface AuthContextType {
@@ -11,9 +12,11 @@ interface AuthContextType {
   isAdmin: boolean;
   isTechnician: boolean;
   isRequester: boolean;
+  isStoreStaff: boolean;
   isViewer: boolean;
   isPendingApproval: boolean;
   userLocationIds: string[];
+  staffLocationId: string | null;
   recheckApproval: () => Promise<void>;
   login: () => Promise<void>;
   logout: () => Promise<void>;
@@ -27,13 +30,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [userLocationIds, setUserLocationIds] = useState<string[]>([]);
+  const [staffLocationId, setStaffLocationId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isPendingApproval, setIsPendingApproval] = useState(false);
   const unsubDocRef = useRef<(() => void) | null>(null);
   const unsubAllowRef = useRef<(() => void) | null>(null);
 
-  const resolveUserProfile = async (user: User, email: string, assignedRole: UserRole) => {
+  const resolveUserProfile = async (
+    user: User,
+    email: string,
+    assignedRole: UserRole,
+    extra?: { locationIds?: string[]; staffLocationId?: string | null }
+  ) => {
     try {
       const userDocRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userDocRef);
@@ -49,16 +58,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           role: assignedRole,
           disabled: false,
           createdAt: new Date().toISOString(),
+          ...(assignedRole === 'requester' && Array.isArray(extra?.locationIds)
+            ? { locationIds: extra.locationIds }
+            : {}),
+          ...(assignedRole === 'storeStaff' && extra?.staffLocationId
+            ? { staffLocationId: extra.staffLocationId }
+            : {}),
         };
         await setDoc(userDocRef, finalProfile);
       } else {
         const existing = userSnap.data() as UserProfile;
+        const patch: Record<string, any> = {};
         if (existing.role !== assignedRole || existing.disabled) {
-          await setDoc(userDocRef, { role: assignedRole, disabled: false }, { merge: true });
+          patch.role = assignedRole;
+          patch.disabled = false;
           existing.role = assignedRole;
           existing.disabled = false;
         }
+        if (assignedRole === 'requester' && Array.isArray(extra?.locationIds)) {
+          const prevIds = Array.isArray(existing.locationIds) ? existing.locationIds : [];
+          if (JSON.stringify(prevIds) !== JSON.stringify(extra.locationIds)) {
+            patch.locationIds = extra.locationIds;
+            existing.locationIds = extra.locationIds;
+          }
+        }
+        if (assignedRole === 'storeStaff' && extra?.staffLocationId) {
+          if (existing.staffLocationId !== extra.staffLocationId) {
+            patch.staffLocationId = extra.staffLocationId;
+            existing.staffLocationId = extra.staffLocationId;
+          }
+        }
+        if (Object.keys(patch).length > 0) {
+          await setDoc(userDocRef, patch, { merge: true });
+        }
         finalProfile = existing;
+      }
+
+      if (assignedRole === 'requester' && Array.isArray(extra?.locationIds)) {
+        syncPushSubscriptionMetadata(user.uid, {
+          role: 'requester',
+          locationIds: extra.locationIds,
+        });
       }
 
       setUserProfile(finalProfile);
@@ -112,6 +152,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!user) {
         setCurrentUser(null);
         setUserProfile(null);
+        setUserLocationIds([]);
+        setStaffLocationId(null);
         setIsPendingApproval(false);
         setLoading(false);
         return;
@@ -240,10 +282,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               const data = snap.data();
               if (data?.active === true) {
                 const assignedRole = (data.role as UserRole) || 'requester';
-                if (Array.isArray(data.locationIds)) {
-                  setUserLocationIds(data.locationIds);
-                }
-                await resolveUserProfile(user, email, assignedRole);
+                const nextLocIds = assignedRole === 'storeStaff' ? [] : (Array.isArray(data.locationIds) ? data.locationIds : []);
+                const nextStaffLoc = assignedRole === 'storeStaff' && typeof data.staffLocationId === 'string' && data.staffLocationId.trim()
+                  ? data.staffLocationId.trim()
+                  : null;
+                setUserLocationIds(nextLocIds);
+                setStaffLocationId(nextStaffLoc);
+                await resolveUserProfile(user, email, assignedRole, {
+                  locationIds: nextLocIds,
+                  staffLocationId: nextStaffLoc,
+                });
               }
             }
           },
@@ -258,17 +306,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // TRƯỜNG HỢP 2: Tài khoản có trong allowedUsers nhưng active === false -> Bị vô hiệu hóa
       const allowData = allowSnap.data();
       if (allowData?.active !== true) {
+        const disabledRole = (allowData.role as UserRole) || 'requester';
         setCurrentUser(user);
         setUserProfile({
           uid: user.uid,
           email,
           displayName: user.displayName || email.split('@')[0],
           photoURL: user.photoURL || '',
-          role: (allowData.role as UserRole) || 'requester',
+          role: disabledRole,
           disabled: true,
           createdAt: new Date().toISOString(),
+          ...(disabledRole === 'storeStaff' && typeof allowData?.staffLocationId === 'string'
+            ? { staffLocationId: allowData.staffLocationId.trim() }
+            : {}),
         });
-        setUserLocationIds(Array.isArray(allowData?.locationIds) ? allowData.locationIds : []);
+        setUserLocationIds(disabledRole === 'storeStaff' ? [] : (Array.isArray(allowData?.locationIds) ? allowData.locationIds : []));
+        setStaffLocationId(
+          disabledRole === 'storeStaff' && typeof allowData?.staffLocationId === 'string' && allowData.staffLocationId.trim()
+            ? allowData.staffLocationId.trim()
+            : null
+        );
         setIsPendingApproval(false);
         setLoading(false);
         return;
@@ -276,25 +333,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // TRƯỜNG HỢP 3: Hợp lệ với active === true -> Vào ứng dụng bình thường
       const assignedRole = (allowData.role as UserRole) || 'requester';
-      setUserLocationIds(Array.isArray(allowData?.locationIds) ? allowData.locationIds : []);
+      const initialLocIds = assignedRole === 'storeStaff' ? [] : (Array.isArray(allowData?.locationIds) ? allowData.locationIds : []);
+      const initialStaffLoc =
+        assignedRole === 'storeStaff' && typeof allowData?.staffLocationId === 'string' && allowData.staffLocationId.trim()
+          ? allowData.staffLocationId.trim()
+          : null;
+      setUserLocationIds(initialLocIds);
+      setStaffLocationId(initialStaffLoc);
 
       // Cập nhật lastLoginAt trong allowedUsers (non-blocking)
       updateDoc(doc(db, 'allowedUsers', email), {
         lastLoginAt: new Date().toISOString(),
       }).catch((e) => console.warn('Could not update lastLoginAt:', e));
 
-      // Lắng nghe trạng thái thu hồi quyền real-time: tự khóa nếu active đổi thành false, cập nhật locationIds
+      // Lắng nghe trạng thái thu hồi quyền real-time: tự khóa nếu active đổi thành false, cập nhật locationIds / staffLocationId
       const allowRef = doc(db, 'allowedUsers', email);
       unsubAllowRef.current = onSnapshot(
         allowRef,
         async (snap) => {
           if (snap.exists()) {
             const data = snap.data();
+            const liveRole = (data?.role as UserRole) || assignedRole;
             if (data?.active === false) {
               setUserProfile((prev) => (prev ? { ...prev, disabled: true } : null));
             }
-            if (Array.isArray(data?.locationIds)) {
-              setUserLocationIds(data.locationIds);
+            if (liveRole === 'storeStaff') {
+              setUserLocationIds([]);
+              const liveStaffLoc =
+                typeof data?.staffLocationId === 'string' && data.staffLocationId.trim()
+                  ? data.staffLocationId.trim()
+                  : null;
+              setStaffLocationId(liveStaffLoc);
+            } else {
+              setStaffLocationId(null);
+              if (Array.isArray(data?.locationIds)) {
+                setUserLocationIds(data.locationIds);
+                if (liveRole === 'requester') {
+                  setDoc(doc(db, 'users', user.uid), { locationIds: data.locationIds }, { merge: true }).catch(() => {});
+                  syncPushSubscriptionMetadata(user.uid, {
+                    role: 'requester',
+                    locationIds: data.locationIds,
+                  });
+                }
+              }
             }
           }
         },
@@ -303,7 +384,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       );
 
-      await resolveUserProfile(user, email, assignedRole);
+      await resolveUserProfile(user, email, assignedRole, {
+        locationIds: initialLocIds,
+        staffLocationId: initialStaffLoc,
+      });
       setLoading(false);
     });
 
@@ -326,8 +410,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const snap = await getDoc(doc(db, 'allowedUsers', email));
       if (snap.exists() && snap.data()?.active === true) {
-        const assignedRole = (snap.data().role as UserRole) || 'requester';
-        await resolveUserProfile(currentUser, email, assignedRole);
+        const data = snap.data();
+        const assignedRole = (data.role as UserRole) || 'requester';
+        const nextLocIds = assignedRole === 'storeStaff' ? [] : (Array.isArray(data.locationIds) ? data.locationIds : []);
+        const nextStaffLoc =
+          assignedRole === 'storeStaff' && typeof data.staffLocationId === 'string' && data.staffLocationId.trim()
+            ? data.staffLocationId.trim()
+            : null;
+        setUserLocationIds(nextLocIds);
+        setStaffLocationId(nextStaffLoc);
+        await resolveUserProfile(currentUser, email, assignedRole, {
+          locationIds: nextLocIds,
+          staffLocationId: nextStaffLoc,
+        });
       }
     } catch (e) {
       console.warn('Recheck approval note:', e);
@@ -358,6 +453,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUserProfile(null);
       setCurrentUser(null);
       setUserLocationIds([]);
+      setStaffLocationId(null);
       setIsPendingApproval(false);
       await logoutUser();
     } catch (err: unknown) {
@@ -370,6 +466,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isAdmin = role === 'admin';
   const isTechnician = role === 'technician' || isAdmin;
   const isRequester = role === 'requester';
+  const isStoreStaff = role === 'storeStaff';
   const isViewer = role === 'viewer';
 
   return (
@@ -381,9 +478,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAdmin,
         isTechnician,
         isRequester,
+        isStoreStaff,
         isViewer,
         isPendingApproval,
         userLocationIds,
+        staffLocationId,
         recheckApproval,
         login,
         logout,

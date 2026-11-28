@@ -575,6 +575,27 @@ interface PushDispatchLog {
 let latestPushDispatch: PushDispatchLog | null = null;
 let pushDispatchHistory: PushDispatchLog[] = [];
 
+const PUSH_STATUS_LABELS: Record<string, string> = {
+  'Mới': 'Mới',
+  'Đang xử lý': 'Đang xử lý',
+  'Chờ vật tư': 'Chờ vật tư',
+  'Chờ duyệt': 'Chờ nghiệm thu',
+  'Hoàn thành': 'Hoàn thành',
+  'Đã hủy': 'Đã hủy',
+  'Chờ CHT xác nhận': 'Chờ CHT xác nhận',
+  'Cửa hàng tự xử lý': 'Cửa hàng tự xử lý',
+  'Cửa hàng đã xử lý': 'Cửa hàng đã xử lý',
+  'Cửa hàng từ chối': 'Cửa hàng từ chối',
+  'Đã duyệt': 'Đã duyệt',
+  'Cửa hàng đang tự xử lý': 'Cửa hàng tự xử lý',
+  'Bị từ chối': 'Cửa hàng từ chối',
+};
+
+function getPushStatusLabel(status?: string): string {
+  if (!status) return '';
+  return PUSH_STATUS_LABELS[status] ?? String(status);
+}
+
 function getEventLabel(event: string): string {
   switch (event) {
     case 'new_request':
@@ -584,11 +605,11 @@ function getEventLabel(event: string): string {
     case 'status_changed':
       return 'Đổi trạng thái công việc';
     case 'pending_approval':
-      return 'Gửi duyệt nghiệm thu';
+      return 'Gửi chờ nghiệm thu';
     case 'rework_requested':
       return 'Yêu cầu làm lại';
     case 'approved':
-      return 'Đã duyệt hoàn thành';
+      return 'Đã nghiệm thu hoàn thành';
     case 'comment':
       return 'Bình luận / Trao đổi';
     case 'photo_added':
@@ -597,6 +618,22 @@ function getEventLabel(event: string): string {
       return 'Xuất vật tư mới';
     case 'order_updated':
       return 'Cập nhật thông tin việc';
+    case 'store_staff_pending':
+      return 'NV cửa hàng tạo yêu cầu chờ CHT xác nhận';
+    case 'store_staff_urgent':
+      return 'NV cửa hàng báo sự cố KHẨN CẤP';
+    case 'machine_issue_reported':
+      return 'Báo hỏng / mất máy móc dùng chung';
+    case 'toolkit_report_created':
+      return 'KTV gửi báo cáo đồ nghề cá nhân';
+    case 'toolkit_report_handled':
+      return 'Admin xử lý báo cáo đồ nghề cá nhân';
+    case 'toolkit_check_opened':
+      return 'Mở đợt kiểm kê đồ nghề cá nhân';
+    case 'toolkit_check_submitted':
+      return 'KTV nộp phiếu kiểm kê đồ nghề';
+    case 'toolkit_check_rework':
+      return 'Yêu cầu làm lại kiểm kê đồ nghề';
     default:
       return event;
   }
@@ -624,8 +661,22 @@ app.post('/api/push', async (req: Request, res: Response) => {
   const callerName = extra?.actorName || callerEmail.split('@')[0] || 'Thành viên';
 
   try {
+    const isMachineIssueEvent = event === 'machine_issue_reported';
+    const isToolKitReportCreated = event === 'toolkit_report_created';
+    const isToolKitReportHandled = event === 'toolkit_report_handled';
+    const isToolKitCheckOpened = event === 'toolkit_check_opened';
+    const isToolKitCheckSubmitted = event === 'toolkit_check_submitted';
+    const isToolKitCheckRework = event === 'toolkit_check_rework';
+    const isNonWorkOrderEvent =
+      isMachineIssueEvent ||
+      isToolKitReportCreated ||
+      isToolKitReportHandled ||
+      isToolKitCheckOpened ||
+      isToolKitCheckSubmitted ||
+      isToolKitCheckRework;
+
     // 1. Fetch work order details via Firestore REST API (with robust fallback to extra)
-    const fetchedWorkOrder = await fetchWorkOrder(workOrderId, idToken);
+    const fetchedWorkOrder = isNonWorkOrderEvent ? null : await fetchWorkOrder(workOrderId, idToken);
     const workOrder = fetchedWorkOrder || {
       id: workOrderId,
       code: extra?.workOrderCode || '',
@@ -699,11 +750,17 @@ app.post('/api/push', async (req: Request, res: Response) => {
       }
     }
 
-    // Query 4: Related UIDs (requesterId, createdBy, assigneeId, assigneeIds)
+    // Query 4: Related UIDs (requesterId, createdBy, assigneeId, assigneeIds, toolkit technicianId)
     const relatedUids = new Set<string>();
     if (workOrder.requesterId) relatedUids.add(workOrder.requesterId);
     if (workOrder.createdBy) relatedUids.add(workOrder.createdBy);
     if (workOrder.assigneeId) relatedUids.add(workOrder.assigneeId);
+    if (extra?.technicianId) relatedUids.add(String(extra.technicianId));
+    if (Array.isArray(extra?.recipientUids)) {
+      for (const u of extra.recipientUids) {
+        if (u) relatedUids.add(String(u));
+      }
+    }
     if (Array.isArray(workOrder.assigneeIds)) {
       for (const u of workOrder.assigneeIds) {
         if (u) relatedUids.add(u);
@@ -766,6 +823,23 @@ app.post('/api/push', async (req: Request, res: Response) => {
 
     const allSubscriptions = Array.from(docsMap.values());
 
+    // For store staff events, also read users collection (authorized users can read users)
+    // to resolve Cửa hàng trưởng (role === 'requester' with matching locationIds)
+    const usersByUid = new Map<string, any>();
+    const isStoreStaffEvent = event === 'store_staff_pending' || event === 'store_staff_urgent';
+    const targetLocationId = String(workOrder.locationId || extra?.locationId || '').trim();
+    if (isStoreStaffEvent) {
+      const usersRes = await runStructuredQuery({ from: [{ collectionId: 'users' }] }, idToken);
+      if (usersRes.error) {
+        queryErrors.push(`Users query (CHT lookup): ${usersRes.error}`);
+      } else {
+        for (const u of usersRes.docs) {
+          const uidKey = u?.uid || u?.id;
+          if (uidKey) usersByUid.set(uidKey, u);
+        }
+      }
+    }
+
     // 3. Evaluate target recipients strictly from pushSubscriptions
     const targetSubs: any[] = [];
     const skippedList: Array<{ email: string; role: string; platform?: string; reason: string }> = [];
@@ -803,6 +877,87 @@ app.post('/api/push', async (req: Request, res: Response) => {
         continue;
       }
 
+      // Special routing for storeStaff events (giữ nguyên hoàn toàn các sự kiện cũ bên dưới)
+      if (isStoreStaffEvent) {
+        const matchedUserDoc = usersByUid.get(subUid);
+        const effectiveRole = matchedUserDoc?.role || subRole;
+        const isDisabledUser = matchedUserDoc?.disabled === true;
+        const userLocs: string[] = Array.isArray(matchedUserDoc?.locationIds) ? matchedUserDoc.locationIds : [];
+        const subLocs: string[] = Array.isArray(subDoc.locationIds) ? subDoc.locationIds : [];
+        const mergedLocIds = new Set<string>([...userLocs, ...subLocs]);
+
+        const isAdminSub =
+          effectiveRole === 'admin' || subEmail === ROOT_ADMIN_EMAIL.toLowerCase();
+        const isTechSub = effectiveRole === 'technician' && !isAdminSub;
+        const isStoreManagerForLocation =
+          !isDisabledUser &&
+          effectiveRole === 'requester' &&
+          Boolean(targetLocationId) &&
+          mergedLocIds.has(targetLocationId);
+
+        let shouldSendStoreEvent = false;
+        let storeEventReason = '';
+
+        if (event === 'store_staff_pending') {
+          if (isStoreManagerForLocation) {
+            shouldSendStoreEvent = true;
+            storeEventReason = 'Cửa hàng trưởng của cơ sở (Yêu cầu mới chờ xác nhận)';
+          } else {
+            const skipReason = 'Yêu cầu chờ CHT xác nhận chỉ gửi cho Cửa hàng trưởng của cơ sở';
+            skippedList.push({ email: subEmail, role: effectiveRole, platform: subPlatform, reason: skipReason });
+            deviceResults.push({
+              id: subDoc.id,
+              uid: subUid,
+              email: subEmail,
+              role: effectiveRole,
+              platform: subPlatform,
+              endpointHash: subDoc.id,
+              status: 'skipped',
+              resultMessage: `Bỏ qua (${skipReason})`,
+              reason: skipReason,
+            });
+          }
+        } else if (event === 'store_staff_urgent') {
+          if (isAdminSub && !isDisabledUser) {
+            shouldSendStoreEvent = true;
+            storeEventReason = 'Admin hệ thống (Sự cố khẩn cấp từ cửa hàng)';
+          } else if (isTechSub && !isDisabledUser) {
+            shouldSendStoreEvent = true;
+            storeEventReason = 'Kỹ thuật viên (Sự cố khẩn cấp từ cửa hàng)';
+          } else if (isStoreManagerForLocation) {
+            shouldSendStoreEvent = true;
+            storeEventReason = 'Cửa hàng trưởng của cơ sở (Sự cố khẩn cấp)';
+          } else {
+            const skipReason = 'Không thuộc kỹ thuật hoặc Cửa hàng trưởng cơ sở này';
+            skippedList.push({ email: subEmail, role: effectiveRole, platform: subPlatform, reason: skipReason });
+            deviceResults.push({
+              id: subDoc.id,
+              uid: subUid,
+              email: subEmail,
+              role: effectiveRole,
+              platform: subPlatform,
+              endpointHash: subDoc.id,
+              status: 'skipped',
+              resultMessage: `Bỏ qua (${skipReason})`,
+              reason: skipReason,
+            });
+          }
+        }
+
+        if (shouldSendStoreEvent) {
+          targetSubs.push(subDoc);
+          targetList.push({
+            email: subEmail,
+            role: effectiveRole,
+            platform: subPlatform,
+            uid: subUid,
+            id: subDoc.id,
+            reason: storeEventReason,
+          });
+        }
+        continue;
+      }
+
       // Determine Admin vs Technician
       const isAdmin =
         subRole === 'admin' ||
@@ -815,10 +970,116 @@ app.post('/api/push', async (req: Request, res: Response) => {
       const isTechSelfCreated =
         workOrder.requestOrigin === 'KTV tự tạo' || workOrder.selfCreated === true;
 
-      if (isAdmin) {
-        // Admin nhận mọi sự kiện của mọi việc (bao gồm pending_approval, rework_requested, approved)
+      if (isToolKitCheckOpened) {
+        const recipientSet = new Set<string>(
+          Array.isArray(extra?.recipientUids) ? extra.recipientUids.map((u: any) => String(u)) : []
+        );
+        if (recipientSet.has(subUid)) {
+          shouldSend = true;
+          reason = 'Kỹ thuật viên được giao phiếu kiểm kê mới';
+        } else {
+          const skipReason = 'Thông báo mở đợt kiểm kê chỉ gửi cho kỹ thuật viên có phiếu mới';
+          skippedList.push({
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            reason: skipReason,
+          });
+          deviceResults.push({
+            id: subDoc.id,
+            uid: subUid,
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            endpointHash: subDoc.id,
+            status: 'skipped',
+            resultMessage: `Bỏ qua (${skipReason})`,
+            reason: skipReason,
+          });
+        }
+      } else if (isToolKitCheckRework) {
+        const targetTechId = String(extra?.technicianId || '').trim();
+        if (targetTechId && subUid === targetTechId) {
+          shouldSend = true;
+          reason = 'Kỹ thuật viên nhận yêu cầu làm lại kiểm kê đồ nghề';
+        } else {
+          const skipReason = 'Yêu cầu làm lại kiểm kê chỉ gửi cho kỹ thuật viên của phiếu';
+          skippedList.push({
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            reason: skipReason,
+          });
+          deviceResults.push({
+            id: subDoc.id,
+            uid: subUid,
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            endpointHash: subDoc.id,
+            status: 'skipped',
+            resultMessage: `Bỏ qua (${skipReason})`,
+            reason: skipReason,
+          });
+        }
+      } else if (isToolKitReportHandled) {
+        const targetTechId = String(extra?.technicianId || '').trim();
+        if (targetTechId && subUid === targetTechId) {
+          shouldSend = true;
+          reason = 'Kỹ thuật viên nhận kết quả xử lý báo cáo đồ nghề';
+        } else {
+          const skipReason = 'Kết quả xử lý báo cáo đồ nghề chỉ gửi cho kỹ thuật viên gửi báo cáo';
+          skippedList.push({
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            reason: skipReason,
+          });
+          deviceResults.push({
+            id: subDoc.id,
+            uid: subUid,
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            endpointHash: subDoc.id,
+            status: 'skipped',
+            resultMessage: `Bỏ qua (${skipReason})`,
+            reason: skipReason,
+          });
+        }
+      } else if (isAdmin) {
+        // Admin nhận mọi sự kiện của mọi việc (bao gồm pending_approval, rework_requested, approved, machine_issue_reported, toolkit_report_created, toolkit_check_submitted)
         shouldSend = true;
-        reason = 'Admin hệ thống (Nhận tất cả sự kiện)';
+        reason = isMachineIssueEvent
+          ? 'Admin hệ thống (Cảnh báo máy móc hỏng/mất)'
+          : isToolKitReportCreated
+          ? 'Admin hệ thống (Báo cáo đồ nghề cá nhân mới)'
+          : isToolKitCheckSubmitted
+          ? 'Admin hệ thống (Phiếu kiểm kê đồ nghề chờ xác nhận)'
+          : 'Admin hệ thống (Nhận tất cả sự kiện)';
+      } else if (isMachineIssueEvent || isToolKitReportCreated || isToolKitCheckSubmitted) {
+        const skipReason = isToolKitCheckSubmitted
+          ? 'Phiếu kiểm kê nộp chờ xác nhận chỉ gửi cho Admin'
+          : isToolKitReportCreated
+          ? 'Báo cáo đồ nghề cá nhân chỉ gửi cho Admin'
+          : 'Cảnh báo máy móc hỏng/mất chỉ gửi cho Admin';
+        skippedList.push({
+          email: subEmail,
+          role: subRole,
+          platform: subPlatform,
+          reason: skipReason,
+        });
+        deviceResults.push({
+          id: subDoc.id,
+          uid: subUid,
+          email: subEmail,
+          role: subRole,
+          platform: subPlatform,
+          endpointHash: subDoc.id,
+          status: 'skipped',
+          resultMessage: `Bỏ qua (${skipReason})`,
+          reason: skipReason,
+        });
       } else if (isTechnician) {
         if (event === 'pending_approval') {
           // Chờ duyệt chỉ gửi cho người duyệt (admin hoặc người tạo) + admin
@@ -992,14 +1253,16 @@ app.post('/api/push', async (req: Request, res: Response) => {
         body = `${callerName} ${extra?.changes || `giao việc ${code} cho ${workOrder.assigneeName || 'kỹ thuật viên'}`} tại ${location}`;
         break;
 
-      case 'status_changed':
-        title = `${prefix}🔄 Đổi trạng thái: ${code ? `${code} - ` : ''}${extra?.newStatus || workOrder.status}`;
-        body = `${callerName} chuyển ${code} sang "${extra?.newStatus || workOrder.status}" tại ${location}${extra?.changes ? ` (${extra.changes})` : ''}`;
+      case 'status_changed': {
+        const displayNextStatus = getPushStatusLabel(extra?.newStatus || workOrder.status);
+        title = `${prefix}🔄 Đổi trạng thái: ${code ? `${code} - ` : ''}${displayNextStatus}`;
+        body = `${callerName} chuyển ${code} sang "${displayNextStatus}" tại ${location}${extra?.changes ? ` (${extra.changes})` : ''}`;
         break;
+      }
 
       case 'pending_approval':
-        title = `${prefix}⏳ Chờ duyệt: ${code ? `${code} - ` : ''}${woTitle}`;
-        body = `${callerName} báo hoàn thành ${code}, gửi duyệt nghiệm thu tại ${location}`;
+        title = `${prefix}⏳ Chờ nghiệm thu: ${code ? `${code} - ` : ''}${woTitle}`;
+        body = `${callerName} báo hoàn thành ${code}, gửi chờ nghiệm thu tại ${location}`;
         break;
 
       case 'rework_requested': {
@@ -1010,8 +1273,8 @@ app.post('/api/push', async (req: Request, res: Response) => {
       }
 
       case 'approved':
-        title = `${prefix}✅ Đã duyệt hoàn thành: ${code ? `${code} - ` : ''}${woTitle}`;
-        body = `${callerName} đã duyệt hoàn thành ${code} tại ${location}`;
+        title = `${prefix}✅ Đã nghiệm thu hoàn thành: ${code ? `${code} - ` : ''}${woTitle}`;
+        body = `${callerName} đã nghiệm thu hoàn thành ${code} tại ${location}`;
         break;
 
       case 'comment':
@@ -1034,6 +1297,89 @@ app.post('/api/push', async (req: Request, res: Response) => {
         body = `${callerName} ${extra?.changes || 'sửa thông tin'} việc ${code} tại ${location}`;
         break;
 
+      case 'store_staff_pending': {
+        const reporterName = String(workOrder.reportedByName || extra?.reportedByName || callerName).trim();
+        title = `⏳ Yêu cầu mới chờ xác nhận`;
+        body = `Yêu cầu mới chờ xác nhận từ ${reporterName} - ${location}`;
+        break;
+      }
+
+      case 'store_staff_urgent': {
+        const reporterName = String(workOrder.reportedByName || extra?.reportedByName || callerName).trim();
+        title = `🚨 KHẨN - 🔔 Việc mới: ${code ? `${code} - ` : ''}${woTitle}`;
+        body = `${reporterName} báo sự cố KHẨN CẤP: ${woTitle} tại ${location}`;
+        break;
+      }
+
+      case 'machine_issue_reported': {
+        const conditionAfter = String(extra?.conditionAfter || 'Hỏng').trim();
+        const machineName = String(extra?.machineName || 'Máy móc dùng chung').trim();
+        const assetCode = String(extra?.assetCode || '').trim();
+        const noteAfter = String(extra?.noteAfter || '').trim();
+        const isLost = conditionAfter === 'Mất';
+        title = `${isLost ? '🚨 Báo MẤT máy' : '⚠️ Báo HỎNG máy'}: ${machineName}${assetCode ? ` (${assetCode})` : ''}`;
+        body = `${callerName} trả máy với tình trạng "${conditionAfter}"${noteAfter ? `: ${noteAfter.slice(0, 100)}` : ''}`;
+        break;
+      }
+
+      case 'toolkit_report_created': {
+        const reportKind = String(extra?.kind || 'hỏng').trim();
+        const itemName = String(extra?.itemName || 'Đồ nghề').trim();
+        const note = String(extra?.note || '').trim();
+        const iconPrefix =
+          reportKind === 'mất'
+            ? '🚨 Báo mất đồ nghề'
+            : reportKind === 'đã mua bổ sung'
+            ? '🛒 Đã mua bổ sung đồ nghề'
+            : '⚠️ Báo hỏng đồ nghề';
+        title = `${iconPrefix}: ${itemName}`;
+        body = `${callerName} gửi báo cáo "${itemName}"${note ? `: ${note.slice(0, 100)}` : ''}`;
+        break;
+      }
+
+      case 'toolkit_report_handled': {
+        const reportKind = String(extra?.kind || 'hỏng').trim();
+        const decision = String(extra?.decision || 'Đã xử lý').trim();
+        const itemName = String(extra?.itemName || 'Đồ nghề').trim();
+        const adminNote = String(extra?.adminNote || '').trim();
+        const kindLabel =
+          reportKind === 'mất'
+            ? 'báo mất'
+            : reportKind === 'đã mua bổ sung'
+            ? 'đã mua bổ sung'
+            : 'báo hỏng';
+        title =
+          decision === 'Từ chối'
+            ? `❌ Từ chối báo cáo đồ nghề: ${itemName}`
+            : `✅ Đã xử lý báo cáo đồ nghề: ${itemName}`;
+        body = `${callerName} ${decision === 'Từ chối' ? 'từ chối' : 'đã xử lý'} ${kindLabel} "${itemName}"${adminNote ? `: ${adminNote.slice(0, 100)}` : ''}`;
+        break;
+      }
+
+      case 'toolkit_check_opened': {
+        const periodLabel = String(extra?.periodLabel || 'Kỳ kiểm kê').trim();
+        const windowEnd = String(extra?.windowEnd || '').trim();
+        title = `📋 Mở đợt kiểm kê đồ nghề: ${periodLabel}`;
+        body = `${callerName} mở đợt kiểm kê "${periodLabel}"${windowEnd ? ` (hạn ${windowEnd})` : ''}. Vui lòng kiểm kê bộ đồ nghề của bạn.`;
+        break;
+      }
+
+      case 'toolkit_check_submitted': {
+        const periodLabel = String(extra?.periodLabel || 'Kỳ kiểm kê').trim();
+        const techName = String(extra?.technicianName || callerName).trim();
+        title = `📝 Nộp kiểm kê đồ nghề: ${techName}`;
+        body = `${techName} vừa nộp phiếu kiểm kê "${periodLabel}", đang chờ Admin xác nhận.`;
+        break;
+      }
+
+      case 'toolkit_check_rework': {
+        const periodLabel = String(extra?.periodLabel || 'Kỳ kiểm kê').trim();
+        const adminNote = String(extra?.adminNote || '').trim();
+        title = `↩️ Yêu cầu làm lại kiểm kê: ${periodLabel}`;
+        body = `${callerName} yêu cầu làm lại kiểm kê "${periodLabel}"${adminNote ? `: ${adminNote.slice(0, 100)}` : ''}`;
+        break;
+      }
+
       default:
         res.status(400).json({ error: `Sự kiện không hỗ trợ: ${event}` });
         return;
@@ -1044,10 +1390,26 @@ app.post('/api/push', async (req: Request, res: Response) => {
       body,
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
-      url: code ? `/?cv=${encodeURIComponent(code)}` : `/?orderId=${encodeURIComponent(workOrderId)}`,
+      url:
+        event === 'machine_issue_reported'
+          ? '/?tab=toolkits&sub=shared'
+          : isToolKitCheckSubmitted
+          ? '/?tab=toolkits&sub=checks'
+          : isToolKitReportCreated || isToolKitReportHandled || isToolKitCheckOpened || isToolKitCheckRework
+          ? '/?tab=toolkits&sub=personal'
+          : code
+          ? `/?cv=${encodeURIComponent(code)}`
+          : `/?orderId=${encodeURIComponent(workOrderId)}`,
       workOrderId,
       code,
-      tag: `wo-${workOrderId}`,
+      tag:
+        event === 'machine_issue_reported'
+          ? `machine-${workOrderId}`
+          : isToolKitCheckOpened || isToolKitCheckSubmitted || isToolKitCheckRework
+          ? `toolkit-check-${workOrderId}`
+          : isToolKitReportCreated || isToolKitReportHandled
+          ? `toolkit-report-${workOrderId}`
+          : `wo-${workOrderId}`,
     });
 
     // 4. Send to matched devices & track results
@@ -2166,6 +2528,72 @@ async function ensureChecklistPhotoOrderFolder(
   };
 }
 
+const MAX_MACHINE_PHOTOS_PER_PHASE = 4;
+
+async function fetchToolMachineServer(machineId: string, idToken: string): Promise<any | null> {
+  const res = await fetch(`${FIRESTORE_BASE}/toolMachines/${encodeURIComponent(machineId)}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (!res.ok) return null;
+  return parseFirestoreDoc(await res.json());
+}
+
+async function fetchToolLoanServer(loanId: string, idToken: string): Promise<any | null> {
+  const res = await fetch(`${FIRESTORE_BASE}/toolLoans/${encodeURIComponent(loanId)}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (!res.ok) return null;
+  return parseFirestoreDoc(await res.json());
+}
+
+async function fetchMachinePhotosByLoanServer(loanId: string, idToken: string): Promise<QueryResult> {
+  return runStructuredQuery(
+    {
+      from: [{ collectionId: 'toolPhotos' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'loanId' },
+          op: 'EQUAL',
+          value: { stringValue: loanId },
+        },
+      },
+    },
+    idToken
+  );
+}
+
+async function ensureMachinePhotoFolder(
+  accessToken: string,
+  machineName: string,
+  loanId: string,
+  refDateInput?: string
+): Promise<{ folderId: string; folderPath: string }> {
+  const parsedDate = refDateInput ? new Date(refDateInput) : new Date();
+  const refDate = isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+  const vnParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(refDate);
+  const yearStr = vnParts.find((p) => p.type === 'year')?.value || String(refDate.getUTCFullYear());
+  const monthStr =
+    vnParts.find((p) => p.type === 'month')?.value || String(refDate.getUTCMonth() + 1).padStart(2, '0');
+  const yearMonthStr = `${yearStr}-${monthStr}`;
+  const machineSegment = sanitizeDriveFolderSegment(machineName, 'May_moc');
+  const loanSegment = sanitizeDriveFolderSegment(loanId, 'UNKNOWN');
+
+  const rootFolderId = await findOrCreateDriveFolder(accessToken, VIDEO_ROOT_FOLDER_NAME);
+  const machinesRootId = await findOrCreateDriveFolder(accessToken, 'Máy móc', rootFolderId);
+  const machineFolderId = await findOrCreateDriveFolder(accessToken, machineSegment, machinesRootId);
+  const yearMonthFolderId = await findOrCreateDriveFolder(accessToken, yearMonthStr, machineFolderId);
+  const loanFolderId = await findOrCreateDriveFolder(accessToken, loanSegment, yearMonthFolderId);
+
+  return {
+    folderId: loanFolderId,
+    folderPath: `${VIDEO_ROOT_FOLDER_NAME}/Máy móc/${machineSegment}/${yearMonthStr}/${loanSegment}`,
+  };
+}
+
 async function listDriveFolderFileNames(accessToken: string, folderId: string): Promise<Set<string>> {
   const q = `trashed = false and '${escapeDriveQueryValue(folderId)}' in parents`;
   const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(name)&pageSize=200`;
@@ -2256,6 +2684,184 @@ async function setDriveFileTrashed(
   return { ok: true };
 }
 
+// Khởi tạo phiên tải ảnh máy móc dùng chung trực tiếp lên Google Drive (JSON Resumable Upload, giống cơ chế video)
+app.post('/api/machine-photos/upload-session', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const decoded = decodeAndValidateIdToken(authHeader);
+  if (!decoded) {
+    res.status(401).json({ error: 'Xác thực không hợp lệ. Vui lòng đăng nhập lại.' });
+    return;
+  }
+
+  const validatedOrigin = extractValidatedOrigin(req);
+  if (!validatedOrigin) {
+    res.status(403).json({
+      error: 'Nguồn gửi yêu cầu (Origin) không nằm trong danh sách tên miền hợp lệ.',
+    });
+    return;
+  }
+
+  const idToken = authHeader!.substring(7).trim();
+  const caller = await verifyApprovedDriveCaller(decoded, idToken);
+  if (!caller.approved) {
+    res.status(caller.errorStatus || 403).json({
+      error: caller.errorMessage || 'Không có quyền tải ảnh máy móc dùng chung.',
+    });
+    return;
+  }
+
+  if (!caller.isCallerAdmin && caller.role !== 'technician') {
+    res.status(403).json({
+      error: 'Chỉ Quản trị viên hoặc Kỹ thuật viên mới được tải ảnh máy móc dùng chung.',
+    });
+    return;
+  }
+
+  const { machineId, loanId, phase: rawPhase, size } = req.body || {};
+  if (
+    !machineId ||
+    typeof machineId !== 'string' ||
+    !loanId ||
+    typeof loanId !== 'string' ||
+    !/^[A-Za-z0-9_-]{4,128}$/.test(loanId)
+  ) {
+    res.status(400).json({ error: 'Thiếu hoặc sai mã máy (machineId) / mã lượt mượn (loanId).' });
+    return;
+  }
+
+  const phase = parseVideoPhase(rawPhase);
+  if (!phase) {
+    res.status(400).json({ error: 'Nhóm ảnh (phase) phải là "before" hoặc "after".' });
+    return;
+  }
+
+  const numericSize = Math.round(Number(size));
+  if (!Number.isFinite(numericSize) || numericSize <= 0 || numericSize > MAX_CHECKLIST_PHOTO_BYTES) {
+    res.status(400).json({ error: 'Dung lượng ảnh đã xử lý không hợp lệ (tối đa 2MB).' });
+    return;
+  }
+
+  const machineDoc = await fetchToolMachineServer(machineId, idToken);
+  if (!machineDoc) {
+    res.status(403).json({ error: 'Không tìm thấy máy móc hoặc bạn không có quyền truy cập.' });
+    return;
+  }
+
+  let refBorrowedAt: string | undefined;
+  if (phase === 'after') {
+    const loanDoc = await fetchToolLoanServer(loanId, idToken);
+    if (!loanDoc) {
+      res.status(403).json({ error: 'Không tìm thấy phiếu mượn máy hoặc bạn không có quyền truy cập.' });
+      return;
+    }
+    if (loanDoc.machineId !== machineId) {
+      res.status(400).json({ error: 'Thông tin máy và phiếu mượn không khớp.' });
+      return;
+    }
+    if (!caller.isCallerAdmin && loanDoc.borrowerId !== decoded.uid) {
+      res.status(403).json({ error: 'Chỉ người mượn máy này hoặc Quản trị viên mới được tải ảnh lên.' });
+      return;
+    }
+    refBorrowedAt = loanDoc.borrowedAt;
+  } else {
+    // Với ảnh Trước khi mượn: phiếu toolLoans chưa được tạo cho tới khi ảnh tải xong.
+    // Kiểm tra máy vẫn đang ở trạng thái 'Còn dùng' (hoặc người gọi là người đang giữ phiếu này).
+    if (machineDoc.status !== 'Còn dùng') {
+      const existingLoan = await fetchToolLoanServer(loanId, idToken);
+      const isSameOwnerRetry =
+        existingLoan &&
+        existingLoan.machineId === machineId &&
+        (caller.isCallerAdmin || existingLoan.borrowerId === decoded.uid);
+      if (!isSameOwnerRetry) {
+        res.status(409).json({
+          error: `Máy hiện đang ở trạng thái "${machineDoc.status}", không thể tải ảnh mượn mới.`,
+        });
+        return;
+      }
+      refBorrowedAt = existingLoan.borrowedAt;
+    }
+  }
+
+  const tokenResult = await getAdminDriveAccessToken();
+  if (!tokenResult.accessToken) {
+    res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+    return;
+  }
+  const accessToken = tokenResult.accessToken;
+
+  try {
+    const machineName = String(machineDoc.name || machineId);
+    const { folderId, folderPath } = await ensureMachinePhotoFolder(
+      accessToken,
+      machineName,
+      loanId,
+      refBorrowedAt
+    );
+
+    const existingDriveNames = await listDriveFolderFileNames(accessToken, folderId);
+    const phaseToken = phase === 'before' ? 'truoc' : 'sau';
+    let seq = 1;
+    let targetFileName = `${phaseToken}_${seq}.jpg`;
+    while (existingDriveNames.has(targetFileName)) {
+      seq++;
+      targetFileName = `${phaseToken}_${seq}.jpg`;
+    }
+
+    const initRes = await fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,mimeType',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          Origin: validatedOrigin,
+          'X-Upload-Content-Type': 'image/jpeg',
+          'X-Upload-Content-Length': String(numericSize),
+        },
+        body: JSON.stringify({
+          name: targetFileName,
+          parents: [folderId],
+          mimeType: 'image/jpeg',
+        }),
+      }
+    );
+
+    if (!initRes.ok) {
+      const errJson: any = await initRes.json().catch(() => ({}));
+      const driveMsg = errJson?.error?.message || `HTTP ${initRes.status}`;
+      console.warn('[Drive Machine Photo] Resumable session init failed:', initRes.status, driveMsg);
+      res.status(502).json({
+        error: `Google Drive từ chối khởi tạo phiên tải ảnh (${initRes.status}): ${driveMsg}`,
+      });
+      return;
+    }
+
+    const sessionUri = initRes.headers.get('location');
+    if (!sessionUri) {
+      res.status(502).json({ error: 'Google Drive không trả về địa chỉ phiên tải ảnh (Location).' });
+      return;
+    }
+
+    console.log(
+      `[Drive Machine Photo] Khởi tạo phiên tải ${targetFileName} (${Math.round(
+        numericSize / 1024
+      )}KB) -> ${folderPath} bởi ${caller.displayName}`
+    );
+
+    res.json({
+      sessionUri,
+      folderId,
+      folderPath,
+      fileName: targetFileName,
+    });
+  } catch (err: any) {
+    console.warn('[Drive Machine Photo] Session error:', err?.message || String(err));
+    res.status(502).json({
+      error: err?.message || 'Lỗi tạo thư mục hoặc khởi tạo phiên tải ảnh trên Google Drive.',
+    });
+  }
+});
+
 app.post(
   '/api/checklist-photos/upload',
   express.raw({ type: 'application/octet-stream', limit: '3mb' }),
@@ -2306,14 +2912,23 @@ app.post(
       return;
     }
 
-    const { workOrderId, itemNo, phase: rawPhase, width, height, thumb } = meta || {};
-    if (!workOrderId || typeof workOrderId !== 'string') {
-      res.status(400).json({ error: 'Thiếu mã công việc (workOrderId).' });
-      return;
-    }
-    if (!itemNo || typeof itemNo !== 'string' || itemNo.trim().length === 0) {
-      res.status(400).json({ error: 'Thiếu mã hạng mục checklist (itemNo).' });
-      return;
+    const { kind: rawKind, workOrderId, itemNo, machineId, loanId, phase: rawPhase, width, height, thumb } = meta || {};
+    const photoKind = rawKind === 'machine' ? 'machine' : 'checklist';
+
+    if (photoKind === 'checklist') {
+      if (!workOrderId || typeof workOrderId !== 'string') {
+        res.status(400).json({ error: 'Thiếu mã công việc (workOrderId).' });
+        return;
+      }
+      if (!itemNo || typeof itemNo !== 'string' || itemNo.trim().length === 0) {
+        res.status(400).json({ error: 'Thiếu mã hạng mục checklist (itemNo).' });
+        return;
+      }
+    } else {
+      if (!machineId || typeof machineId !== 'string' || !loanId || typeof loanId !== 'string') {
+        res.status(400).json({ error: 'Thiếu mã máy (machineId) hoặc mã lượt mượn (loanId).' });
+        return;
+      }
     }
     const phase = parseVideoPhase(rawPhase);
     if (!phase) {
@@ -2333,6 +2948,142 @@ app.post(
       thumb.length > MAX_CHECKLIST_THUMB_CHARS
     ) {
       res.status(400).json({ error: 'Ảnh thu nhỏ (thumb) không hợp lệ hoặc vượt quá giới hạn.' });
+      return;
+    }
+
+    if (photoKind === 'machine') {
+      if (!caller.isCallerAdmin && caller.role !== 'technician') {
+        res.status(403).json({
+          error: 'Chỉ Quản trị viên hoặc Kỹ thuật viên mới được tải ảnh máy móc dùng chung.',
+        });
+        return;
+      }
+
+      const loanDoc = await fetchToolLoanServer(loanId, idToken);
+      if (!loanDoc) {
+        res.status(403).json({ error: 'Không tìm thấy phiếu mượn máy hoặc bạn không có quyền truy cập.' });
+        return;
+      }
+      if (loanDoc.machineId !== machineId) {
+        res.status(400).json({ error: 'Thông tin máy và phiếu mượn không khớp.' });
+        return;
+      }
+      if (!caller.isCallerAdmin && loanDoc.borrowerId !== decoded.uid) {
+        res.status(403).json({ error: 'Chỉ người mượn máy này hoặc Quản trị viên mới được tải ảnh lên.' });
+        return;
+      }
+
+      const existingRes = await fetchMachinePhotosByLoanServer(loanId, idToken);
+      if (existingRes.error) {
+        res.status(existingRes.statusCode || 500).json({
+          error: `Không thể kiểm tra ảnh hiện có của lượt mượn (${existingRes.error}).`,
+        });
+        return;
+      }
+
+      const samePhasePhotos = existingRes.docs.filter(
+        (p: any) => p.kind === 'machine' && p.phase === phase
+      );
+      if (samePhasePhotos.length >= MAX_MACHINE_PHOTOS_PER_PHASE) {
+        res.status(400).json({
+          error: `Ảnh ${phase === 'before' ? 'Trước' : 'Sau'} đã đạt tối đa ${MAX_MACHINE_PHOTOS_PER_PHASE} ảnh.`,
+        });
+        return;
+      }
+
+      const tokenResult = await getAdminDriveAccessToken();
+      if (!tokenResult.accessToken) {
+        res.status(tokenResult.errorStatus || 503).json({ error: tokenResult.errorMessage });
+        return;
+      }
+      const accessToken = tokenResult.accessToken;
+
+      let uploadedDriveId = '';
+      try {
+        const machineDoc = await fetchToolMachineServer(machineId, idToken);
+        const machineName = String(machineDoc?.name || loanDoc.machineName || machineId);
+        const { folderId, folderPath } = await ensureMachinePhotoFolder(
+          accessToken,
+          machineName,
+          loanId,
+          loanDoc.borrowedAt
+        );
+
+        const existingDriveNames = await listDriveFolderFileNames(accessToken, folderId);
+        const phaseToken = phase === 'before' ? 'truoc' : 'sau';
+        let seq = samePhasePhotos.length + 1;
+        let targetFileName = `${phaseToken}_${seq}.jpg`;
+        while (existingDriveNames.has(targetFileName)) {
+          seq++;
+          targetFileName = `${phaseToken}_${seq}.jpg`;
+        }
+
+        const uploadedFile = await uploadJpegBufferToDrive(
+          accessToken,
+          folderId,
+          targetFileName,
+          jpegBuffer
+        );
+        uploadedDriveId = uploadedFile.id;
+
+        const takenAt = new Date().toISOString();
+        const firestorePayload = {
+          fields: {
+            kind: { stringValue: 'machine' },
+            loanId: { stringValue: loanId },
+            machineId: { stringValue: machineId },
+            phase: { stringValue: phase },
+            driveFileId: { stringValue: uploadedFile.id },
+            thumb: { stringValue: thumb },
+            takenBy: { stringValue: decoded.uid },
+            takenAt: { stringValue: takenAt },
+          },
+        };
+
+        const writeRes = await fetch(`${FIRESTORE_BASE}/toolPhotos`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(firestorePayload),
+        });
+
+        const writeText = await writeRes.text();
+        let writeJson: any = {};
+        try {
+          writeJson = JSON.parse(writeText);
+        } catch {
+          // ignore
+        }
+
+        if (!writeRes.ok) {
+          await setDriveFileTrashed(accessToken, uploadedFile.id, true).catch(() => {});
+          const fsErr = writeJson?.error?.message || writeText.slice(0, 180);
+          res.status(writeRes.status === 403 ? 403 : 500).json({
+            error: `Lưu metadata ảnh máy móc vào Firestore thất bại (${writeRes.status}): ${fsErr}`,
+          });
+          return;
+        }
+
+        const savedDoc = parseFirestoreDoc(writeJson);
+        console.log(
+          `[Drive Machine Photo] ${machineName} (${loanId}) | ${targetFileName} (${Math.round(
+            jpegBuffer.length / 1024
+          )}KB) -> ${folderPath} bởi ${caller.displayName}`
+        );
+
+        res.json({
+          photo: savedDoc,
+          folderPath,
+        });
+      } catch (err: any) {
+        if (uploadedDriveId) {
+          await setDriveFileTrashed(accessToken, uploadedDriveId, true).catch(() => {});
+        }
+        console.warn('[Drive Machine Photo] Upload error:', err?.message || String(err));
+        res.status(502).json({ error: err?.message || 'Lỗi tải ảnh máy móc lên Google Drive.' });
+      }
       return;
     }
 
@@ -2502,31 +3253,57 @@ app.get('/api/checklist-photos/file/:driveFileId', async (req: Request, res: Res
   }
 
   const driveFileId = String(req.params.driveFileId || '').trim();
+  const kind = String(req.query.kind || 'checklist').trim();
   const workOrderId = String(req.query.workOrderId || '').trim();
-  if (!driveFileId || !workOrderId) {
-    res.status(400).json({ error: 'Thiếu driveFileId hoặc workOrderId.' });
-    return;
-  }
+  const loanId = String(req.query.loanId || '').trim();
 
-  // Verify caller can read this work order and that driveFileId belongs to it
-  const workOrder = await fetchWorkOrder(workOrderId, idToken);
-  if (!workOrder) {
-    res.status(403).json({ error: 'Bạn không có quyền xem ảnh của công việc này.' });
-    return;
-  }
+  if (kind === 'machine') {
+    if (caller.role !== 'admin' && caller.role !== 'technician') {
+      res.status(403).json({ error: 'Chỉ Quản trị viên hoặc Kỹ thuật viên mới được xem ảnh máy móc.' });
+      return;
+    }
+    if (!driveFileId || !loanId) {
+      res.status(400).json({ error: 'Thiếu driveFileId hoặc loanId.' });
+      return;
+    }
+    const photosRes = await fetchMachinePhotosByLoanServer(loanId, idToken);
+    if (photosRes.error) {
+      res.status(photosRes.statusCode || 500).json({ error: `Không thể xác minh ảnh máy móc (${photosRes.error}).` });
+      return;
+    }
+    const matchedMachinePhoto = photosRes.docs.find(
+      (p: any) => p.kind === 'machine' && p.driveFileId === driveFileId
+    );
+    if (!matchedMachinePhoto) {
+      res.status(404).json({ error: 'Không tìm thấy ảnh thuộc lượt mượn máy này.' });
+      return;
+    }
+  } else {
+    if (!driveFileId || !workOrderId) {
+      res.status(400).json({ error: 'Thiếu driveFileId hoặc workOrderId.' });
+      return;
+    }
 
-  const photosRes = await fetchWorkOrderPhotosServer(workOrderId, idToken);
-  if (photosRes.error) {
-    res.status(photosRes.statusCode || 500).json({ error: `Không thể xác minh ảnh (${photosRes.error}).` });
-    return;
-  }
+    // Verify caller can read this work order and that driveFileId belongs to it
+    const workOrder = await fetchWorkOrder(workOrderId, idToken);
+    if (!workOrder) {
+      res.status(403).json({ error: 'Bạn không có quyền xem ảnh của công việc này.' });
+      return;
+    }
 
-  const matchedPhoto = photosRes.docs.find(
-    (p: any) => p.storage === 'drive' && p.driveFileId === driveFileId
-  );
-  if (!matchedPhoto) {
-    res.status(404).json({ error: 'Không tìm thấy ảnh thuộc công việc này.' });
-    return;
+    const photosRes = await fetchWorkOrderPhotosServer(workOrderId, idToken);
+    if (photosRes.error) {
+      res.status(photosRes.statusCode || 500).json({ error: `Không thể xác minh ảnh (${photosRes.error}).` });
+      return;
+    }
+
+    const matchedPhoto = photosRes.docs.find(
+      (p: any) => p.storage === 'drive' && p.driveFileId === driveFileId
+    );
+    if (!matchedPhoto) {
+      res.status(404).json({ error: 'Không tìm thấy ảnh thuộc công việc này.' });
+      return;
+    }
   }
 
   const tokenResult = await getAdminDriveAccessToken();

@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'technician' | 'requester' | 'viewer';
+export type UserRole = 'admin' | 'technician' | 'requester' | 'viewer' | 'storeStaff';
 
 export const ROOT_ADMIN_EMAIL = 'lenguyenphuctho@gmail.com';
 export const ALLOWED_COMPANY_DOMAIN = '@goathgame.com.vn';
@@ -26,6 +26,7 @@ export interface AllowedUser {
   addedAt: string;
   lastLoginAt: string | null;
   locationIds?: string[];
+  staffLocationId?: string;
 }
 
 export interface UserProfile {
@@ -36,6 +37,8 @@ export interface UserProfile {
   role: UserRole;
   disabled?: boolean;
   createdAt: string;
+  locationIds?: string[];
+  staffLocationId?: string;
 }
 
 export interface LocationItem {
@@ -63,13 +66,18 @@ export interface EquipmentItem {
 export type WorkOrderPriority = 'thap' | 'trung_binh' | 'cao' | 'khan_cap';
 
 export type WorkOrderStatus =
+  | 'Chờ CHT xác nhận'
   | 'Mới'
   | 'Đã duyệt'
   | 'Đang xử lý'
   | 'Chờ vật tư'
   | 'Chờ duyệt'
   | 'Hoàn thành'
-  | 'Đã đóng';
+  | 'Đã đóng'
+  | 'Cửa hàng tự xử lý'
+  | 'Cửa hàng đã xử lý'
+  | 'Cửa hàng từ chối'
+  | 'Đã hủy';
 
 export type WorkOrderSource = 'request' | 'internal';
 export type WorkOrderType = 'repair' | 'maintenance' | 'electrical';
@@ -101,7 +109,14 @@ export interface WorkOrderNotificationRecord {
   sentAt: string;
   sentBy: string;
   sentByName: string;
-  type: 'assign' | 'remind' | 'pending_approval' | 'rework_requested' | 'approved';
+  type:
+    | 'assign'
+    | 'remind'
+    | 'pending_approval'
+    | 'rework_requested'
+    | 'approved'
+    | 'store_staff_pending'
+    | 'store_staff_urgent';
   recipientName: string;
 }
 
@@ -159,6 +174,19 @@ export interface WorkOrder {
   assigneeType?: WorkOrderAssigneeType;
   assigneeIds?: string[];
 
+  // Optional fields for Store Staff & CHT Triage / Self-handle flow
+  createdByRole?: UserRole;
+  reportedByName?: string;
+  isUrgent?: boolean;
+  triageBy?: string;
+  triageByName?: string;
+  triageAt?: string;
+  triageNote?: string;
+  selfHandleNote?: string;
+  selfHandledAt?: string;
+  selfHandledBy?: string;
+  selfHandledByName?: string;
+
   // Optional fields for Submission & Approval workflow
   submittedAt?: string;
   submittedBy?: string;
@@ -180,12 +208,78 @@ export function isWorkOrderCompleted(woOrStatus?: { status?: string } | string |
 }
 
 /**
- * Chuẩn hóa trạng thái hiển thị: mọi việc cũ 'Đã đóng' hiển thị như 'Hoàn thành'
+ * Chuẩn hóa trạng thái hiển thị cũ (GIỮ NGUYÊN cho ktSummaryService / web VHMN).
  */
 export function getDisplayStatus(status?: WorkOrderStatus | string | null): WorkOrderStatus {
   if (!status) return 'Mới';
   if (status === 'Đã đóng') return 'Hoàn thành';
+  if (status === 'Cửa hàng đang tự xử lý') return 'Cửa hàng tự xử lý';
+  if (status === 'Bị từ chối') return 'Cửa hàng từ chối';
   return status as WorkOrderStatus;
+}
+
+/**
+ * BẢNG TÊN HIỂN THỊ DÙNG CHUNG (giá trị lưu Firestore -> chữ hiển thị trên giao diện / PDF / thông báo).
+ * KHÔNG đổi giá trị lưu Firestore hay JSON gửi web VHMN.
+ */
+export const WORK_ORDER_STATUS_LABELS: Record<string, string> = {
+  'Mới': 'Mới',
+  'Đang xử lý': 'Đang xử lý',
+  'Chờ vật tư': 'Chờ vật tư',
+  'Chờ duyệt': 'Chờ nghiệm thu',
+  'Hoàn thành': 'Hoàn thành',
+  'Đã hủy': 'Đã hủy',
+  'Chờ CHT xác nhận': 'Chờ CHT xác nhận',
+  'Cửa hàng tự xử lý': 'Cửa hàng tự xử lý',
+  'Cửa hàng đã xử lý': 'Cửa hàng đã xử lý',
+  'Cửa hàng từ chối': 'Cửa hàng từ chối',
+  // Trạng thái cũ / tương thích ngược (giữ nguyên tên hoặc ánh xạ chuẩn, không sửa dữ liệu cũ)
+  'Đã duyệt': 'Đã duyệt',
+  'Cửa hàng đang tự xử lý': 'Cửa hàng tự xử lý',
+  'Bị từ chối': 'Cửa hàng từ chối',
+};
+
+/**
+ * Lấy chữ hiển thị thống nhất từ bảng dùng chung.
+ * Trạng thái nào chưa có trong bảng (ví dụ 'Đã đóng' hoặc giá trị lạ) -> trả nguyên giá trị lưu, không lỗi.
+ */
+export function getWorkOrderStatusLabel(status?: WorkOrderStatus | string | null): string {
+  if (!status) return '';
+  return WORK_ORDER_STATUS_LABELS[status] ?? String(status);
+}
+
+/**
+ * Các trạng thái thuộc phạm vi cửa hàng / đã dừng, KHÔNG hiển thị cho Kỹ thuật viên
+ */
+export const STORE_NON_TECH_STATUSES: readonly string[] = [
+  'Chờ CHT xác nhận',
+  'Cửa hàng tự xử lý',
+  'Cửa hàng đã xử lý',
+  'Cửa hàng từ chối',
+  'Đã hủy',
+  // Tương thích dữ liệu cũ nếu có
+  'Cửa hàng đang tự xử lý',
+  'Bị từ chối',
+];
+
+export function isStoreNonTechStatus(status?: string | null): boolean {
+  if (!status) return false;
+  return STORE_NON_TECH_STATUSES.includes(status);
+}
+
+/**
+ * Các trạng thái kết thúc tại cửa hàng (không còn mở, không tính quá hạn)
+ */
+export const STORE_TERMINAL_STATUSES: readonly string[] = [
+  'Cửa hàng đã xử lý',
+  'Cửa hàng từ chối',
+  'Đã hủy',
+  'Bị từ chối',
+];
+
+export function isStoreTerminalStatus(status?: string | null): boolean {
+  if (!status) return false;
+  return STORE_TERMINAL_STATUSES.includes(status);
 }
 
 /**
@@ -219,14 +313,14 @@ export function getWorkOrderApproverInfo(wo: WorkOrder): {
     return {
       type: 'admin',
       label: 'Trưởng nhóm / Admin',
-      badgeText: 'Chờ Trưởng nhóm / Admin duyệt',
+      badgeText: 'Chờ Trưởng nhóm / Admin nghiệm thu',
     };
   }
   const requesterLabel = wo.requesterName?.trim() || 'Người yêu cầu';
   return {
     type: 'requester',
     label: requesterLabel,
-    badgeText: `Chờ ${requesterLabel} duyệt`,
+    badgeText: `Chờ ${requesterLabel} nghiệm thu`,
   };
 }
 
@@ -346,7 +440,7 @@ export function hasNonTechnicalAssignee(
     const matchedUser = users.find((u) => u.uid === uid);
     if (!matchedUser) return false;
     const effectiveRole = getEffectiveUserRole(matchedUser, allowedUsers);
-    return effectiveRole === 'viewer' || effectiveRole === 'requester';
+    return effectiveRole === 'viewer' || effectiveRole === 'requester' || effectiveRole === 'storeStaff';
   });
 }
 
@@ -506,6 +600,7 @@ export interface WorkOrderPhoto {
   uploadedBy?: string;
   uploadedByName?: string;
   uploadedAt?: string;
+  imageData?: string; // compressed JPEG data URL (~<=180KB when storage === 'firestore')
   dataUrl?: string; // legacy compressed base64 JPEG < 150KB
   takenBy: string;
   takenByName: string;
@@ -963,5 +1058,229 @@ export interface KtSummaryDocument {
     };
     cards: KtSummaryCard[];
   };
+}
+
+// ============================================================
+// Đồ nghề & Thiết bị — Bộ đồ nghề cá nhân
+// ============================================================
+
+export interface ToolKitTemplateItem {
+  no: number;
+  name: string;
+  qty: number;
+  unitPrice: number;
+}
+
+export interface ToolKitTemplate {
+  items: ToolKitTemplateItem[];
+  version: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export type ToolKitStatus = 'Đang giữ' | 'Đã thu hồi' | string;
+export type ToolKitItemStatus = 'Đủ' | 'Chờ mua bổ sung' | 'Hỏng' | 'Mất' | string;
+
+export interface ToolKitItem {
+  no: number;
+  name: string;
+  qty: number;
+  status: ToolKitItemStatus;
+  replaceDeadline?: string; // yyyy-mm-dd, chỉ khi status === 'Chờ mua bổ sung'
+  note?: string;
+}
+
+export interface ToolKit {
+  id: string;
+  technicianId: string;
+  technicianName: string;
+  issuedAt: string; // yyyy-mm-dd
+  issuedByName: string;
+  status: ToolKitStatus;
+  templateVersion: number;
+  items: ToolKitItem[];
+  returnedAt?: string; // yyyy-mm-dd
+  returnedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ToolKitValueItem {
+  no: number;
+  unitPrice: number;
+}
+
+export interface ToolKitValue {
+  id: string;
+  items: ToolKitValueItem[];
+  total: number;
+  updatedAt: string;
+}
+
+export type ToolKitEventType = 'giao' | 'đổi mới' | 'mất' | 'bổ sung' | 'thu hồi' | string;
+
+export interface ToolKitEvent {
+  id: string;
+  kitId: string;
+  technicianId: string;
+  technicianName: string;
+  type: ToolKitEventType;
+  itemNo?: number;
+  itemName?: string;
+  qty?: number;
+  note: string;
+  actorId: string;
+  actorName: string;
+  at: string;
+}
+
+export type ToolKitReportKind = 'hỏng' | 'mất' | 'đã mua bổ sung';
+export type ToolKitReportStatus = 'Chờ xử lý' | 'Đã xử lý' | 'Từ chối';
+
+export interface ToolKitReport {
+  id: string;
+  kitId: string;
+  reporterId: string;
+  reporterName: string;
+  technicianId: string;
+  itemNo: number;
+  itemName: string;
+  kind: ToolKitReportKind;
+  note: string;
+  photoCount: number;
+  status: ToolKitReportStatus;
+  adminNote: string;
+  handledBy: string;
+  handledAt: string;
+  createdAt: string;
+}
+
+export type ToolKitPhotoPhase = 'report' | 'old' | 'new' | 'overall' | 'item';
+
+export interface ToolKitPhoto {
+  id: string;
+  kind: 'kit';
+  ownerId: string;
+  kitId: string;
+  refType: 'report' | 'event' | 'check';
+  refId: string;
+  phase: ToolKitPhotoPhase;
+  itemNo?: number;
+  storage?: WorkOrderPhotoStorage;
+  imageData?: string;
+  driveFileId?: string;
+  thumb: string;
+  takenBy: string;
+  takenAt: string;
+}
+
+export type ToolKitCheckStatus =
+  | 'Chưa kiểm'
+  | 'Cần làm lại'
+  | 'Chờ xác nhận'
+  | 'Đã xác nhận';
+
+export type ToolKitCheckItemState = 'Đủ' | 'Hỏng' | 'Mất';
+
+export interface ToolKitCheckItemResult {
+  no: number;
+  name: string;
+  qty: number;
+  state: ToolKitCheckItemState;
+  note: string;
+  photoCount: number;
+}
+
+export interface ToolKitCheck {
+  id: string;
+  periodId: string;
+  periodLabel: string;
+  isTrial: boolean;
+  windowStart: string; // yyyy-mm-dd
+  windowEnd: string; // yyyy-mm-dd
+  kitId: string;
+  technicianId: string;
+  technicianName: string;
+  createdAt: string;
+  createdBy: string;
+  status: ToolKitCheckStatus;
+  results: ToolKitCheckItemResult[];
+  overallNote: string;
+  submittedAt: string;
+  submittedBy: string;
+  submittedByName: string;
+  updatedAt: string;
+  confirmedAt?: string;
+  confirmedBy?: string;
+  confirmedByName?: string;
+  adminNote?: string;
+}
+
+// ============================================================
+// Đồ nghề & Thiết bị — Máy móc dùng chung
+// ============================================================
+
+export type ToolMachineStatus = 'Còn dùng' | 'Đang mượn' | 'Đang sửa' | 'Hỏng' | 'Mất';
+
+export interface ToolMachine {
+  id: string;
+  name: string;
+  assetCode: string;
+  purchaseDate: string; // yyyy-mm-dd
+  storageLocation: string;
+  status: ToolMachineStatus;
+  statusNote: string;
+  currentLoanId: string;
+  currentHolderId: string;
+  currentHolderName: string;
+  currentSiteName: string;
+  expectedReturnDate: string; // yyyy-mm-dd
+  lastBorrowedAt: string;
+  lastReturnedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ToolMachineValue {
+  id: string;
+  value: number;
+  updatedAt: string;
+}
+
+export type ToolLoanStatus = 'Đang mượn' | 'Đã trả';
+export type ToolLoanConditionAfter = 'Tốt' | 'Hỏng' | 'Mất';
+
+export interface ToolLoan {
+  id: string;
+  machineId: string;
+  machineName: string;
+  borrowerId: string;
+  borrowerName: string;
+  siteId: string;
+  siteName: string;
+  borrowedAt: string;
+  expectedReturnDate: string; // yyyy-mm-dd
+  status: ToolLoanStatus;
+  conditionBefore: string;
+  photoCountBefore: number;
+  returnedAt: string;
+  conditionAfter: ToolLoanConditionAfter | '';
+  noteAfter: string;
+  photoCountAfter: number;
+  updatedAt: string;
+}
+
+export interface ToolPhoto {
+  id: string;
+  kind: 'machine';
+  loanId: string;
+  machineId: string;
+  phase: 'before' | 'after';
+  storage?: WorkOrderPhotoStorage;
+  imageData?: string;
+  driveFileId?: string;
+  thumb: string;
+  takenBy: string;
+  takenAt: string;
 }
 

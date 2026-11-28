@@ -44,7 +44,14 @@ interface ZaloShareModalProps {
   technician?: UserProfile | null;
   location?: LocationItem | null;
   equipment?: EquipmentItem | null;
-  type?: 'assign' | 'remind' | 'pending_approval' | 'rework_requested' | 'approved';
+  type?:
+    | 'assign'
+    | 'remind'
+    | 'pending_approval'
+    | 'rework_requested'
+    | 'approved'
+    | 'store_staff_pending'
+    | 'store_staff_urgent';
   reworkReason?: string;
   onSuccessToast: (msg: string) => void;
   onErrorToast: (msg: string) => void;
@@ -71,7 +78,7 @@ export const ZaloShareModal: React.FC<ZaloShareModalProps> = ({
   onErrorToast,
   onWorkOrderUpdated,
 }) => {
-  const { userProfile, isAdmin } = useAuth();
+  const { userProfile, isAdmin, isStoreStaff } = useAuth();
   const [copied, setCopied] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -111,7 +118,11 @@ export const ZaloShareModal: React.FC<ZaloShareModalProps> = ({
   const originText = getWorkOrderOrigin(workOrder);
   const approverInfo = getWorkOrderApproverInfo(workOrder);
   const recipientName =
-    type === 'pending_approval'
+    type === 'store_staff_pending'
+      ? 'Cửa hàng trưởng'
+      : type === 'store_staff_urgent'
+      ? 'Cửa hàng trưởng & Phòng kỹ thuật'
+      : type === 'pending_approval'
       ? approverInfo.label
       : technician?.displayName || getWorkOrderAssigneeDisplay(workOrder) || 'Phòng kỹ thuật';
 
@@ -119,24 +130,46 @@ export const ZaloShareModal: React.FC<ZaloShareModalProps> = ({
   const buildDefaultMessage = () => {
     const priorityText = PRIORITY_LABELS[workOrder.priority] || workOrder.priority;
     const dueText = workOrder.dueDate ? formatDate(workOrder.dueDate) : 'Chưa đặt hạn';
-    const locText = location?.name || (workOrder.locationId ? 'Vị trí công trình' : 'Chưa chỉ định');
+    const locText = location?.name || workOrder.requestingStoreName || (workOrder.locationId ? 'Vị trí công trình' : 'Chưa chỉ định');
     const eqText = equipment ? `[${equipment.code}] ${equipment.name}` : (workOrder.equipmentId ? 'Thiết bị kỹ thuật' : 'Không gắn thiết bị');
-    const actorName = userProfile?.displayName || 'Thành viên';
+    const actorName = workOrder.reportedByName || userProfile?.displayName || 'Thành viên';
     const storeExtra = workOrder.requestingStoreName ? ` (${workOrder.requestingStoreName})` : '';
     const fallbackInstruction = `(Nếu link không mở được: mở app từ biểu tượng trên Màn hình chính, tìm mã ${workOrder.code})`;
 
+    if (type === 'store_staff_pending') {
+      return `Yêu cầu mới chờ xác nhận từ ${actorName} - ${locText}
+- Mã yêu cầu: ${workOrder.code}
+- Nội dung: ${workOrder.title}${workOrder.description ? `\n- Mô tả: ${workOrder.description}` : ''}
+
+👉 Bấm vào liên kết để kiểm tra & xác nhận:
+${directUrl}
+
+${fallbackInstruction}`;
+    }
+
+    if (type === 'store_staff_urgent') {
+      return `🚨 KHẨN CẤP - Yêu cầu sửa chữa từ ${actorName} - ${locText}
+- Mã yêu cầu: ${workOrder.code}
+- Nội dung: ${workOrder.title}${workOrder.description ? `\n- Mô tả: ${workOrder.description}` : ''}
+
+👉 Bấm vào liên kết để xem chi tiết & xử lý ngay:
+${directUrl}
+
+${fallbackInstruction}`;
+    }
+
     if (type === 'pending_approval') {
-      return `[KT & CSVC - GỬI DUYỆT NGHIỆM THU]
+      return `[KT & CSVC - GỬI NGHIỆM THU]
 Chào ${recipientName},
-Công việc sau đã hoàn thành sửa chữa và đang chờ bạn duyệt nghiệm thu:
+Công việc sau đã hoàn thành sửa chữa và đang chờ bạn nghiệm thu:
 - Mã công việc: ${workOrder.code}
 - Tiêu đề: ${workOrder.title}
 - Nguồn công việc: ${originText}${storeExtra}
 - Vị trí: ${locText}
 - Thiết bị: ${eqText}
-- Người gửi duyệt: ${actorName}
+- Người gửi nghiệm thu: ${actorName}
 
-👉 Bấm vào liên kết để kiểm tra ảnh & duyệt hoàn thành:
+👉 Bấm vào liên kết để kiểm tra ảnh & nghiệm thu hoàn thành:
 ${directUrl}
 
 ${fallbackInstruction}`;
@@ -160,7 +193,7 @@ ${fallbackInstruction}`;
     }
 
     if (type === 'approved') {
-      return `[KT & CSVC - ĐÃ DUYỆT HOÀN THÀNH]
+      return `[KT & CSVC - ĐÃ NGHIỆM THU HOÀN THÀNH]
 Chào ${recipientName},
 Công việc sau đã được nghiệm thu và chính thức Hoàn thành:
 - Mã công việc: ${workOrder.code}
@@ -247,7 +280,13 @@ ${fallbackInstruction}`;
       pending_approval: 'Đã gửi thông báo chờ duyệt',
       rework_requested: 'Đã gửi thông báo yêu cầu làm lại',
       approved: 'Đã gửi thông báo duyệt hoàn thành',
+      store_staff_pending: 'Đã gửi yêu cầu chờ CHT xác nhận qua Zalo',
+      store_staff_urgent: 'Đã gửi cảnh báo khẩn cấp qua Zalo',
     };
+
+    if (isStoreStaff) {
+      return;
+    }
 
     try {
       // 1. Update workOrder document notificationHistory array (Admin only to comply with Security Rules)
@@ -362,6 +401,10 @@ ${fallbackInstruction}`;
               <h3 className="text-base font-black text-slate-900 leading-tight">
                 {type === 'remind'
                   ? `Nhắc việc cho ${recipientName}`
+                  : type === 'store_staff_pending'
+                  ? `Gửi yêu cầu chờ Cửa hàng trưởng xác nhận`
+                  : type === 'store_staff_urgent'
+                  ? `Báo sự cố KHẨN CẤP qua Zalo`
                   : type === 'pending_approval'
                   ? `Báo duyệt nghiệm thu cho ${recipientName}`
                   : type === 'rework_requested'

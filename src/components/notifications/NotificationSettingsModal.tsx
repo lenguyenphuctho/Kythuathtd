@@ -41,7 +41,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
   onClose,
   onToast,
 }) => {
-  const { userProfile } = useAuth();
+  const { userProfile, userLocationIds } = useAuth();
   const [status, setStatus] = useState<PushStatus | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
@@ -131,6 +131,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
       uid: userProfile.uid,
       email: userProfile.email,
       role: userProfile.role,
+      locationIds: userProfile.role === 'requester' ? userLocationIds : undefined,
     });
     setIsLoading(false);
 

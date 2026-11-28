@@ -34,6 +34,8 @@ import {
   Loader2,
   Video,
   Download,
+  Ban,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   WorkOrder,
@@ -56,19 +58,23 @@ import {
   hasNonTechnicalAssignee,
   isWorkOrderAssignedTo,
   isWorkOrderCompleted,
-  getDisplayStatus,
+  getWorkOrderStatusLabel,
   getWorkOrderApproverInfo,
   canUserApproveWorkOrder,
+  isStoreNonTechStatus,
+  isStoreTerminalStatus,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
-import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
+import { PriorityBadge, StatusBadge, AcknowledgmentBadge, NewOrderStageBadge } from '../common/Badge';
 import { ZaloShareModal } from './ZaloShareModal';
-import { formatDate, formatDateTime, formatRelativeTime, formatCurrency } from '../../utils/formatters';
+import { formatDate, formatDateTime, formatRelativeTime, formatCurrency, getWaitingDurationInfo } from '../../utils/formatters';
 import { exportWorkOrderSlipPdf, isMobileOrTabletDevice } from '../../utils/exportUtils';
 import { uploadWorkOrderToDrive } from '../../services/googleDriveService';
 import { PhotoSection } from './PhotoSection';
 import { VideoSection } from './VideoSection';
 import { WorkOrderMaterialsSection } from './WorkOrderMaterialsSection';
+import { StoreSelfHandlePanel } from './StoreSelfHandlePanel';
+import { ChtTriageActions } from './StoreTriageSection';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 import {
@@ -126,13 +132,18 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   onError,
   onSuccessToast,
 }) => {
-  const { userProfile, isAdmin, isTechnician, isRequester, isViewer } = useAuth();
+  const { userProfile, isAdmin, isTechnician, isRequester, isViewer, userLocationIds } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'info' | 'checklist' | 'photos' | 'videos' | 'materials' | 'costs' | 'comments' | 'history'>('info');
   const [photos, setPhotos] = useState<WorkOrderPhoto[]>([]);
   const [videos, setVideos] = useState<WorkOrderVideo[]>([]);
   const [comments, setComments] = useState<WorkOrderComment[]>([]);
   const [history, setHistory] = useState<WorkOrderHistory[]>([]);
+  const [justSentToTechOrder, setJustSentToTechOrder] = useState<WorkOrder | null>(null);
+  const [checklistPhotoStatus, setChecklistPhotoStatus] = useState<{
+    hasBusyPhoto: boolean;
+    hasErrorPhoto: boolean;
+  }>({ hasBusyPhoto: false, hasErrorPhoto: false });
 
   const isFinishedOrder = isWorkOrderCompleted(workOrder);
   const canApprove = workOrder ? canUserApproveWorkOrder(workOrder, userProfile) : false;
@@ -141,12 +152,22 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   // Read-only calculation:
   // - Hoàn thành / Đã đóng: locked for everyone except Admin
   // - Chờ duyệt: locked for Technicians (unless Admin)
-  const isLockedForCurrentUser = Boolean(readOnly || (!isAdmin && isFinishedOrder));
+  const isStoreClosedOrder = Boolean(workOrder && isStoreTerminalStatus(workOrder.status));
+  const isLockedForCurrentUser = Boolean(
+    readOnly || (!isAdmin && (isFinishedOrder || isStoreClosedOrder))
+  );
   const isTechReadOnly = Boolean(
     readOnly ||
-    (!isAdmin && isTechnician && (workOrder?.status === 'Chờ duyệt' || isFinishedOrder))
+    (!isAdmin && isTechnician && (workOrder?.status === 'Chờ duyệt' || isFinishedOrder || isStoreClosedOrder))
   );
   const isReadOnlyEditor = Boolean(isLockedForCurrentUser || isTechReadOnly);
+  const canChtManageThisStore = Boolean(
+    workOrder &&
+    isRequester &&
+    !readOnly &&
+    userLocationIds &&
+    userLocationIds.includes(workOrder.locationId)
+  );
 
   // Self-created task editing state (for technician on own active task)
   const [isEditingSelfCreated, setIsEditingSelfCreated] = useState(false);
@@ -211,6 +232,18 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Admin status action modals (Cancel, Reopen, Send-to-tech, Advanced Override)
+  const [showCancelAdminModal, setShowCancelAdminModal] = useState(false);
+  const [cancelAdminReason, setCancelAdminReason] = useState('');
+  const [isCancelingAdmin, setIsCancelingAdmin] = useState(false);
+  const [reopenTargetStatus, setReopenTargetStatus] = useState<'Đang xử lý' | 'Mới' | null>(null);
+  const [isReopening, setIsReopening] = useState(false);
+  const [isSendingToTech, setIsSendingToTech] = useState(false);
+  const [showAdvancedStatusModal, setShowAdvancedStatusModal] = useState(false);
+  const [advancedTargetStatus, setAdvancedTargetStatus] = useState<WorkOrderStatus>('Mới');
+  const [advancedStatusReason, setAdvancedStatusReason] = useState('');
+  const [isSavingAdvancedStatus, setIsSavingAdvancedStatus] = useState(false);
 
   // Cost editing state
   const [laborCost, setLaborCost] = useState<number>(workOrder?.laborCost || 0);
@@ -329,6 +362,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     setEditDueDate(getWorkOrderDueYmd(workOrder.dueDate));
     setIsEditingSingleDueDate(false);
     setSingleDueDateInput(getWorkOrderDueYmd(workOrder.dueDate));
+    setJustSentToTechOrder((prev) => (prev && prev.id === workOrder.id ? prev : null));
 
     // Populate legacy manual checklist from workOrder (chỉ dùng cho việc cũ không có checklistSnapshot)
     if (isTemplateChecklistOrder(workOrder)) {
@@ -515,19 +549,31 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     }
 
     if (nextStatus === 'Hoàn thành' && !isAdmin && !(canApprove && workOrder.status === 'Chờ duyệt')) {
-      onError('Bạn không có quyền duyệt hoàn thành công việc này.');
+      onError('Bạn không có quyền nghiệm thu hoàn thành công việc này.');
       return;
     }
 
     const requireValidation = nextStatus === 'Chờ duyệt' || workOrder.status !== 'Chờ duyệt';
 
     if (isTemplateChecklist) {
-      // Công việc dạng checklist mẫu: kiểm tra đủ N/N mục & đủ thông tin bắt buộc khi Gửi duyệt / Hoàn thành trực tiếp
+      if (
+        (nextStatus === 'Chờ duyệt' || nextStatus === 'Hoàn thành') &&
+        (checklistPhotoStatus.hasBusyPhoto || checklistPhotoStatus.hasErrorPhoto)
+      ) {
+        onError(
+          checklistPhotoStatus.hasBusyPhoto
+            ? 'Đang xử lý ảnh checklist, vui lòng đợi hoàn tất trước khi gửi duyệt.'
+            : 'Có ảnh checklist bị lỗi, vui lòng bấm "Thử lại" hoặc xóa ảnh lỗi trước khi gửi duyệt.'
+        );
+        setActiveTab('info');
+        return;
+      }
+      // Công việc dạng checklist mẫu: kiểm tra đủ N/N mục & đủ thông tin bắt buộc khi Gửi nghiệm thu / Hoàn thành trực tiếp
       if ((nextStatus === 'Chờ duyệt' || nextStatus === 'Hoàn thành') && requireValidation) {
         const stats = computeTemplateChecklistStats(workOrder, templateSubmission?.latestMap);
         if (!stats.allValid) {
           onError(
-            `Chưa thể ${nextStatus === 'Chờ duyệt' ? 'gửi duyệt' : 'hoàn thành'}! Cần đánh giá đủ ${stats.total}/${stats.total} mục checklist và điền đủ thông tin cho mọi mục "Không đạt".`
+            `Chưa thể ${nextStatus === 'Chờ duyệt' ? 'gửi nghiệm thu' : 'hoàn thành'}! Cần đánh giá đủ ${stats.total}/${stats.total} mục checklist và điền đủ thông tin cho mọi mục "Không đạt".`
           );
           setActiveTab('info');
           return;
@@ -610,17 +656,17 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       const adminEditPrefix = isFinishedOrder && isAdmin ? '[Admin sửa việc đã hoàn thành] ' : '';
       const historyAction =
         nextStatus === 'Chờ duyệt'
-          ? 'Gửi chờ duyệt nghiệm thu'
+          ? 'Gửi chờ nghiệm thu'
           : isApprovingPending
-          ? 'Duyệt hoàn thành'
+          ? 'Nghiệm thu hoàn thành'
           : 'Cập nhật trạng thái';
 
       const historyDetails =
         nextStatus === 'Chờ duyệt'
-          ? `${userProfile.displayName} đã hoàn thành và gửi ${approverInfo?.label || 'người duyệt'} duyệt nghiệm thu`
+          ? `${userProfile.displayName} đã hoàn thành và gửi ${approverInfo?.label || 'người nghiệm thu'} nghiệm thu`
           : isApprovingPending
-          ? `${userProfile.displayName} đã duyệt hoàn thành công việc`
-          : `${adminEditPrefix}Chuyển từ "${getDisplayStatus(workOrder.status)}" sang "${nextStatus}"`;
+          ? `${userProfile.displayName} đã nghiệm thu hoàn thành công việc`
+          : `${adminEditPrefix}Chuyển từ "${getWorkOrderStatusLabel(workOrder.status)}" sang "${getWorkOrderStatusLabel(nextStatus)}"`;
 
       await addDoc(collection(db, 'workOrderHistory'), {
         workOrderId: workOrder.id,
@@ -637,18 +683,18 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           actorName: userProfile.displayName,
           requestOrigin: workOrder.requestOrigin,
           selfCreated: workOrder.selfCreated,
-          changes: 'báo hoàn thành, gửi duyệt nghiệm thu',
+          changes: 'báo hoàn thành, gửi nghiệm thu',
         });
       } else if (nextStatus === 'Hoàn thành') {
         triggerPushNotification('approved', workOrder.id, {
           actorName: userProfile.displayName,
-          changes: 'đã duyệt hoàn thành công việc',
+          changes: 'đã nghiệm thu hoàn thành công việc',
         });
       } else {
         triggerPushNotification('status_changed', workOrder.id, {
           actorName: userProfile.displayName,
           newStatus: nextStatus,
-          changes: `chuyển sang ${nextStatus}`,
+          changes: `chuyển sang ${getWorkOrderStatusLabel(nextStatus)}`,
         });
       }
 
@@ -715,11 +761,11 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       }
 
       if (nextStatus === 'Chờ duyệt') {
-        onSuccessToast('Đã gửi duyệt');
+        onSuccessToast('Đã gửi chờ nghiệm thu');
       } else if (isApprovingPending) {
-        onSuccessToast('Đã duyệt hoàn thành công việc');
+        onSuccessToast('Đã nghiệm thu hoàn thành công việc');
       } else {
-        onSuccessToast(`Đã chuyển trạng thái sang "${nextStatus}"`);
+        onSuccessToast(`Đã chuyển trạng thái sang "${getWorkOrderStatusLabel(nextStatus)}"`);
       }
       onWorkOrderUpdated();
     } catch (err: unknown) {
@@ -728,6 +774,179 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       onError('Không thể cập nhật trạng thái');
     } finally {
       setIsUpdatingStatus(false);
+    }
+  };
+
+  const handleAdminConfirmCancel = async () => {
+    if (!userProfile || !workOrder || !isAdmin) return;
+    const reason = cancelAdminReason.trim();
+    if (!reason) {
+      onError('Vui lòng nhập lý do hủy công việc.');
+      return;
+    }
+    try {
+      setIsCancelingAdmin(true);
+      const now = new Date().toISOString();
+      await updateDoc(doc(db, 'workOrders', workOrder.id), {
+        status: 'Đã hủy',
+        canceledReason: reason,
+        updatedAt: now,
+      });
+      await addDoc(collection(db, 'workOrderHistory'), {
+        workOrderId: workOrder.id,
+        actorId: userProfile.uid,
+        actorName: userProfile.displayName,
+        action: 'Hủy công việc',
+        details: `Chuyển từ "${getWorkOrderStatusLabel(workOrder.status)}" sang "Đã hủy". Lý do: ${reason}`,
+        timestamp: now,
+      });
+      triggerPushNotification('status_changed', workOrder.id, {
+        actorName: userProfile.displayName,
+        newStatus: 'Đã hủy',
+        changes: `hủy công việc (${reason})`,
+      });
+      onSuccessToast('Đã hủy công việc');
+      setShowCancelAdminModal(false);
+      setCancelAdminReason('');
+      onWorkOrderUpdated();
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
+      onError('Không thể hủy công việc');
+    } finally {
+      setIsCancelingAdmin(false);
+    }
+  };
+
+  const handleAdminConfirmReopen = async () => {
+    if (!userProfile || !workOrder || !isAdmin || !reopenTargetStatus) return;
+    try {
+      setIsReopening(true);
+      const now = new Date().toISOString();
+      await updateDoc(doc(db, 'workOrders', workOrder.id), {
+        status: reopenTargetStatus,
+        updatedAt: now,
+      });
+      await addDoc(collection(db, 'workOrderHistory'), {
+        workOrderId: workOrder.id,
+        actorId: userProfile.uid,
+        actorName: userProfile.displayName,
+        action: 'Mở lại công việc',
+        details: `Mở lại công việc, chuyển từ "${getWorkOrderStatusLabel(workOrder.status)}" sang "${getWorkOrderStatusLabel(reopenTargetStatus)}"`,
+        timestamp: now,
+      });
+      triggerPushNotification('status_changed', workOrder.id, {
+        actorName: userProfile.displayName,
+        newStatus: reopenTargetStatus,
+        changes: `mở lại công việc, chuyển sang ${getWorkOrderStatusLabel(reopenTargetStatus)}`,
+      });
+      onSuccessToast(`Đã mở lại công việc (${getWorkOrderStatusLabel(reopenTargetStatus)})`);
+      setReopenTargetStatus(null);
+      onWorkOrderUpdated();
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
+      onError('Không thể mở lại công việc');
+    } finally {
+      setIsReopening(false);
+    }
+  };
+
+  const handleAdminSendChtToTech = async () => {
+    if (!userProfile || !workOrder || !isAdmin || workOrder.status !== 'Chờ CHT xác nhận') return;
+    try {
+      setIsSendingToTech(true);
+      const now = new Date().toISOString();
+      await updateDoc(doc(db, 'workOrders', workOrder.id), {
+        status: 'Mới',
+        assigneeType: 'team',
+        updatedAt: now,
+      });
+      await addDoc(collection(db, 'workOrderHistory'), {
+        workOrderId: workOrder.id,
+        actorId: userProfile.uid,
+        actorName: userProfile.displayName,
+        action: 'Gửi kỹ thuật',
+        details: 'Admin chuyển yêu cầu từ "Chờ CHT xác nhận" sang "Mới" (Phòng kỹ thuật)',
+        timestamp: now,
+      });
+      triggerPushNotification('status_changed', workOrder.id, {
+        actorName: userProfile.displayName,
+        newStatus: 'Mới',
+        changes: 'chuyển yêu cầu cửa hàng sang kỹ thuật xử lý',
+      });
+      onSuccessToast('Đã gửi yêu cầu sang Phòng kỹ thuật');
+      onWorkOrderUpdated();
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
+      onError('Không thể gửi yêu cầu sang kỹ thuật');
+    } finally {
+      setIsSendingToTech(false);
+    }
+  };
+
+  const handleAdminConfirmAdvancedStatus = async () => {
+    if (!userProfile || !workOrder || !isAdmin) return;
+    const reason = advancedStatusReason.trim();
+    if (!reason) {
+      onError('Vui lòng nhập lý do sửa trạng thái nâng cao.');
+      return;
+    }
+    if (advancedTargetStatus === workOrder.status) {
+      onError('Vui lòng chọn trạng thái khác với trạng thái hiện tại.');
+      return;
+    }
+    try {
+      setIsSavingAdvancedStatus(true);
+      const now = new Date().toISOString();
+      const updates: Partial<WorkOrder> = {
+        status: advancedTargetStatus,
+        updatedAt: now,
+      };
+      if (advancedTargetStatus === 'Đã hủy') {
+        updates.canceledReason = reason;
+      } else if (advancedTargetStatus === 'Hoàn thành') {
+        updates.completedAt = workOrder.completedAt || now;
+        updates.approvedAt = now;
+        updates.approvedBy = userProfile.uid;
+        updates.approvedByName = userProfile.displayName;
+      } else if (advancedTargetStatus === 'Chờ duyệt') {
+        updates.submittedAt = now;
+        updates.submittedBy = userProfile.uid;
+        updates.submittedByName = userProfile.displayName;
+      } else if (
+        workOrder.status === 'Chờ CHT xác nhận' &&
+        advancedTargetStatus === 'Mới' &&
+        !workOrder.assigneeId &&
+        !workOrder.assigneeType
+      ) {
+        updates.assigneeType = 'team';
+      }
+      await updateDoc(doc(db, 'workOrders', workOrder.id), updates);
+      await addDoc(collection(db, 'workOrderHistory'), {
+        workOrderId: workOrder.id,
+        actorId: userProfile.uid,
+        actorName: userProfile.displayName,
+        action: 'Sửa trạng thái nâng cao',
+        details: `[Sửa trạng thái nâng cao] Chuyển từ "${getWorkOrderStatusLabel(workOrder.status)}" sang "${getWorkOrderStatusLabel(advancedTargetStatus)}". Lý do: ${reason}`,
+        timestamp: now,
+      });
+      triggerPushNotification('status_changed', workOrder.id, {
+        actorName: userProfile.displayName,
+        newStatus: advancedTargetStatus,
+        changes: `sửa trạng thái sang ${getWorkOrderStatusLabel(advancedTargetStatus)} (${reason})`,
+      });
+      onSuccessToast(`Đã cập nhật trạng thái sang "${getWorkOrderStatusLabel(advancedTargetStatus)}"`);
+      setShowAdvancedStatusModal(false);
+      setAdvancedStatusReason('');
+      onWorkOrderUpdated();
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
+      onError('Không thể cập nhật trạng thái nâng cao');
+    } finally {
+      setIsSavingAdvancedStatus(false);
     }
   };
 
@@ -1217,7 +1436,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const handleConfirmReturn = async () => {
     if (!userProfile || !workOrder) return;
     if (!canApprove || workOrder.status !== 'Chờ duyệt') {
-      onError('Chỉ người có quyền duyệt công việc đang Chờ duyệt mới được yêu cầu làm lại.');
+      onError('Chỉ người có quyền nghiệm thu công việc đang Chờ nghiệm thu mới được yêu cầu làm lại.');
       return;
     }
     const trimmedReason = returnReason.trim();
@@ -1353,9 +1572,63 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     }
   };
 
-  const statusOptions: WorkOrderStatus[] = isAdmin
-    ? ['Mới', 'Đã duyệt', 'Đang xử lý', 'Chờ vật tư', 'Chờ duyệt', 'Hoàn thành']
-    : ['Đang xử lý', 'Chờ vật tư', 'Chờ duyệt'];
+  const techStatusOptions: WorkOrderStatus[] = ['Đang xử lý', 'Chờ vật tư', 'Chờ duyệt'];
+  const adminAdvancedStatusOptions: WorkOrderStatus[] = [
+    'Mới',
+    'Đang xử lý',
+    'Chờ vật tư',
+    'Chờ duyệt',
+    'Hoàn thành',
+    'Đã hủy',
+    'Chờ CHT xác nhận',
+    'Cửa hàng tự xử lý',
+    'Cửa hàng đã xử lý',
+    'Cửa hàng từ chối',
+  ];
+
+  const getAdminNextStatuses = (st: WorkOrderStatus | string): WorkOrderStatus[] => {
+    switch (st) {
+      case 'Mới':
+      case 'Đã duyệt':
+        return ['Đang xử lý', 'Đã hủy'];
+      case 'Đang xử lý':
+        return ['Chờ vật tư', 'Chờ duyệt', 'Đã hủy'];
+      case 'Chờ vật tư':
+        return ['Đang xử lý', 'Chờ duyệt', 'Đã hủy'];
+      case 'Chờ duyệt':
+        return ['Hoàn thành', 'Đang xử lý'];
+      default:
+        return [];
+    }
+  };
+
+  const rawStatus = workOrder ? String(workOrder.status) : '';
+  const isStoreAdminViewOnlyStatus = Boolean(
+    workOrder &&
+      (rawStatus === 'Cửa hàng tự xử lý' ||
+        rawStatus === 'Cửa hàng đang tự xử lý' ||
+        rawStatus === 'Cửa hàng đã xử lý' ||
+        rawStatus === 'Cửa hàng từ chối' ||
+        rawStatus === 'Bị từ chối')
+  );
+  const adminNextStatuses = workOrder ? getAdminNextStatuses(workOrder.status) : [];
+  const canAdminQuickCancel = Boolean(
+    isAdmin &&
+      workOrder &&
+      (workOrder.status === 'Mới' ||
+        workOrder.status === 'Đã duyệt' ||
+        workOrder.status === 'Đang xử lý' ||
+        workOrder.status === 'Chờ vật tư')
+  );
+
+  const openAdvancedStatusModal = () => {
+    if (!workOrder) return;
+    const defaultTarget =
+      adminAdvancedStatusOptions.find((st) => st !== workOrder.status) || 'Mới';
+    setAdvancedTargetStatus(defaultTarget);
+    setAdvancedStatusReason('');
+    setShowAdvancedStatusModal(true);
+  };
 
   return (
     <>
@@ -1368,6 +1641,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 {workOrder.code}
               </span>
               <StatusBadge status={workOrder.status} workOrder={workOrder} />
+              <NewOrderStageBadge workOrder={workOrder} />
               <PriorityBadge priority={workOrder.priority} />
               {getWorkOrderOrigin(workOrder) === 'KTV tự tạo' ? (
                 <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-blue-100 text-blue-800 border border-blue-200 flex items-center gap-1">
@@ -1477,7 +1751,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               </div>
               {workOrder.approvedByName && (
                 <span className="text-[11px] text-emerald-700 hidden sm:inline">
-                  Duyệt bởi: {workOrder.approvedByName}
+                  Nghiệm thu bởi: {workOrder.approvedByName}
                 </span>
               )}
             </div>
@@ -1489,7 +1763,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               <div className="flex items-center gap-2 font-bold">
                 <Clock className="w-4 h-4 text-orange-600 shrink-0" />
                 <span>
-                  {approverInfo?.badgeText || 'Đang chờ duyệt nghiệm thu'}
+                  {approverInfo?.badgeText || 'Đang chờ nghiệm thu'}
                   {workOrder.submittedByName ? ` • Gửi bởi ${workOrder.submittedByName}` : ''}
                 </span>
               </div>
@@ -1516,31 +1790,129 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 <div className="px-5 py-2.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-xs text-slate-700">
                   <div className="flex items-center gap-1.5 font-bold">
                     <Eye className="w-4 h-4 text-slate-500" />
-                    <span>Chế độ Chỉ xem — Công việc đang chờ duyệt, không thể sửa đổi nội dung, vật tư hoặc trạng thái</span>
+                    <span>Chế độ Chỉ xem — Công việc đang chờ nghiệm thu, không thể sửa đổi nội dung, vật tư hoặc trạng thái</span>
                   </div>
                 </div>
               )
             ) : (
               <div className="px-5 py-3 bg-blue-50/60 border-b border-blue-100 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-slate-700">Chuyển trạng thái:</span>
-                  <select
-                    disabled={isUpdatingStatus}
-                    value={getDisplayStatus(workOrder.status)}
-                    onChange={(e) => handleStatusChange(e.target.value as WorkOrderStatus)}
-                    className="px-3 py-1.5 rounded-xl border border-blue-200 font-semibold text-blue-900 bg-white shadow-2xs focus:ring-2 focus:ring-blue-500"
-                  >
-                    {!isAdmin && (workOrder.status === 'Mới' || workOrder.status === 'Đã duyệt') && (
-                      <option value={workOrder.status} disabled>
-                        {workOrder.status}
-                      </option>
-                    )}
-                    {statusOptions.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isAdmin ? (
+                    isStoreAdminViewOnlyStatus ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 font-semibold">
+                        <Eye className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Luồng cửa hàng — Chỉ xem</span>
+                      </span>
+                    ) : workOrder.status === 'Chờ CHT xác nhận' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleAdminSendChtToTech}
+                          disabled={isSendingToTech || isUpdatingStatus}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold active:scale-95 transition-all shadow-xs disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{isSendingToTech ? 'Đang gửi...' : 'Gửi kỹ thuật'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCancelAdminReason('');
+                            setShowCancelAdminModal(true);
+                          }}
+                          disabled={isSendingToTech || isUpdatingStatus}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold active:scale-95 transition-all disabled:opacity-50"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Hủy</span>
+                        </button>
+                      </>
+                    ) : isFinishedOrder ? (
+                      <button
+                        type="button"
+                        onClick={() => setReopenTargetStatus('Đang xử lý')}
+                        disabled={isReopening || isUpdatingStatus}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-bold active:scale-95 transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Mở lại (Đang xử lý)</span>
+                      </button>
+                    ) : workOrder.status === 'Đã hủy' ? (
+                      <button
+                        type="button"
+                        onClick={() => setReopenTargetStatus('Mới')}
+                        disabled={isReopening || isUpdatingStatus}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold active:scale-95 transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Mở lại (Mới)</span>
+                      </button>
+                    ) : adminNextStatuses.length > 0 ? (
+                      <>
+                        <span className="font-bold text-slate-700">Chuyển trạng thái:</span>
+                        <select
+                          disabled={isUpdatingStatus}
+                          value={workOrder.status}
+                          onChange={(e) => {
+                            const selected = e.target.value as WorkOrderStatus;
+                            if (!selected || selected === workOrder.status) return;
+                            if (selected === 'Đã hủy') {
+                              setCancelAdminReason('');
+                              setShowCancelAdminModal(true);
+                              return;
+                            }
+                            if (workOrder.status === 'Chờ duyệt' && selected === 'Đang xử lý') {
+                              setShowReturnModal(true);
+                              return;
+                            }
+                            handleStatusChange(selected);
+                          }}
+                          className="px-3 py-1.5 rounded-xl border border-blue-200 font-semibold text-blue-900 bg-white shadow-2xs focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value={workOrder.status} disabled>
+                            {getWorkOrderStatusLabel(workOrder.status)} (hiện tại)
+                          </option>
+                          {adminNextStatuses.map((st) => (
+                            <option key={st} value={st}>
+                              {workOrder.status === 'Chờ duyệt' && st === 'Đang xử lý'
+                                ? 'Đang xử lý (Yêu cầu làm lại)'
+                                : getWorkOrderStatusLabel(st)}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    ) : (
+                      <span className="text-slate-600 font-semibold">
+                        Trạng thái: {getWorkOrderStatusLabel(workOrder.status)}
+                      </span>
+                    )
+                  ) : (
+                    <>
+                      <span className="font-bold text-slate-700">Chuyển trạng thái:</span>
+                      <select
+                        disabled={isUpdatingStatus}
+                        value={workOrder.status}
+                        onChange={(e) => handleStatusChange(e.target.value as WorkOrderStatus)}
+                        className="px-3 py-1.5 rounded-xl border border-blue-200 font-semibold text-blue-900 bg-white shadow-2xs focus:ring-2 focus:ring-blue-500"
+                      >
+                        {(workOrder.status === 'Mới' || workOrder.status === 'Đã duyệt') && (
+                          <option value={workOrder.status} disabled>
+                            {getWorkOrderStatusLabel(workOrder.status)}
+                          </option>
+                        )}
+                        {isStoreNonTechStatus(workOrder.status) && (
+                          <option value={workOrder.status} disabled>
+                            {getWorkOrderStatusLabel(workOrder.status)}
+                          </option>
+                        )}
+                        {techStatusOptions.map((st) => (
+                          <option key={st} value={st}>
+                            {getWorkOrderStatusLabel(st)}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1589,7 +1961,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                     </button>
                   )}
 
-                  {/* 2. Assigned & Mới / Đã duyệt: Technician can start working */}
+                  {/* 2. Assigned & Mới / Đã duyệt: Start working */}
                   {(workOrder.status === 'Mới' || workOrder.status === 'Đã duyệt') &&
                     (isWorkOrderAssignedTo(workOrder, userProfile?.uid) || isAdmin) && (
                       <button
@@ -1603,19 +1975,55 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       </button>
                     )}
 
-                  {/* 3. In Progress: Technician ALWAYS submits to Chờ duyệt; Admin may complete directly */}
+                  {/* 3. In Progress / Waiting Parts: Submit to Chờ nghiệm thu */}
                   {(workOrder.status === 'Đang xử lý' || workOrder.status === 'Chờ vật tư') &&
                     (isAdmin || isTechnician) && (
                       <button
                         type="button"
-                        onClick={() => handleStatusChange(isAdmin ? 'Hoàn thành' : 'Chờ duyệt')}
-                        disabled={isUpdatingStatus}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 active:scale-95 transition-all shadow-xs"
+                        onClick={() => handleStatusChange('Chờ duyệt')}
+                        disabled={
+                          isUpdatingStatus ||
+                          (isTemplateChecklist &&
+                            (checklistPhotoStatus.hasBusyPhoto ||
+                              checklistPhotoStatus.hasErrorPhoto))
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 active:scale-95 transition-all shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>{isAdmin ? 'Hoàn thành công việc' : 'Hoàn thành (Gửi duyệt)'}</span>
+                        <span>{isAdmin ? 'Chuyển chờ nghiệm thu' : 'Hoàn thành (Gửi nghiệm thu)'}</span>
                       </button>
                     )}
+
+                  {/* 4. Admin quick Cancel button for active technical statuses */}
+                  {canAdminQuickCancel && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCancelAdminReason('');
+                        setShowCancelAdminModal(true);
+                      }}
+                      disabled={isUpdatingStatus}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 font-bold active:scale-95 transition-all"
+                      title="Hủy công việc này (yêu cầu lý do)"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Hủy việc</span>
+                    </button>
+                  )}
+
+                  {/* 5. Admin Advanced Status Override */}
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={openAdvancedStatusModal}
+                      disabled={isUpdatingStatus}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 font-semibold active:scale-95 transition-all"
+                      title="Mở hộp thoại sửa trạng thái nâng cao (bắt buộc nhập lý do)"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Sửa trạng thái nâng cao</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )
@@ -1815,6 +2223,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                               isWorkOrderAssignedTo(workOrder, userProfile?.uid)))
                       )}
                       isSubmittingApproval={isUpdatingStatus}
+                      onPhotoActivityChange={setChecklistPhotoStatus}
                       onSubmitForApproval={(summary, latestMap) =>
                         handleStatusChange('Chờ duyệt', { summary, latestMap })
                       }
@@ -1908,6 +2317,133 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       <span>Công việc đã bị hủy</span>
                     </div>
                     <p className="text-[11px] text-rose-700">Lý do: {workOrder.canceledReason}</p>
+                  </div>
+                )}
+
+                {/* Banner Gửi qua Zalo ngay sau khi CHT chuyển việc sang kỹ thuật */}
+                {justSentToTechOrder && justSentToTechOrder.id === workOrder.id && (
+                  <div className="p-3.5 rounded-2xl bg-blue-50 border-2 border-blue-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 text-xs text-blue-950">
+                      <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-black">Đã chuyển yêu cầu sang phòng kỹ thuật!</div>
+                        <div className="text-[11px] text-blue-800">
+                          Bạn có thể chia sẻ nhanh qua Zalo cho đội kỹ thuật.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZaloRecipient(null);
+                        setZaloReworkReason(undefined);
+                        setZaloModalType('assign');
+                        setIsZaloModalOpen(true);
+                      }}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-xs cursor-pointer shrink-0"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Gửi qua Zalo</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Khối chờ CHT xác nhận (hiển thị thời gian chờ + 3 nút thao tác cho CHT của cơ sở đó) */}
+                {workOrder.status === 'Chờ CHT xác nhận' && (() => {
+                  const waitInfo = getWaitingDurationInfo(workOrder.createdAt);
+                  return (
+                    <div
+                      className={`p-4 rounded-2xl border space-y-3 ${
+                        waitInfo.isLongWait
+                          ? 'bg-rose-50/70 border-rose-300'
+                          : 'bg-amber-50/70 border-amber-300'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs sm:text-sm font-black text-slate-900">
+                            Đang chờ Cửa hàng trưởng xác nhận
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                              waitInfo.isLongWait
+                                ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                : 'bg-amber-100 text-amber-900 border-amber-300'
+                            }`}
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>{waitInfo.text}</span>
+                          </span>
+                          {waitInfo.isLongWait && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-600 text-white">
+                              <AlertTriangle className="w-3 h-3" />
+                              <span>Chờ lâu</span>
+                            </span>
+                          )}
+                        </div>
+                        {workOrder.reportedByName && (
+                          <span className="text-xs text-slate-600">
+                            Người báo: <strong className="text-slate-900">{workOrder.reportedByName}</strong>
+                          </span>
+                        )}
+                      </div>
+
+                      {canChtManageThisStore ? (
+                        <ChtTriageActions
+                          workOrder={workOrder}
+                          location={location || null}
+                          equipment={equipment || null}
+                          onSuccessToast={onSuccessToast}
+                          onErrorToast={onError}
+                          onSentToTech={(updated) => {
+                            setJustSentToTechOrder(updated);
+                            onWorkOrderUpdated();
+                          }}
+                          onActionCompleted={() => onWorkOrderUpdated()}
+                        />
+                      ) : (
+                        <p className="text-xs text-amber-900">
+                          Yêu cầu đang chờ Cửa hàng trưởng của cơ sở xác nhận (Gửi kỹ thuật / Cửa hàng tự làm / Từ chối).
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Khối Xử lý tại cửa hàng (CHT tự xử lý & Admin/CHT xem kết quả đã xử lý với ảnh Trước/Sau) */}
+                {(workOrder.status === 'Cửa hàng tự xử lý' ||
+                  (workOrder.status as string) === 'Cửa hàng đang tự xử lý' ||
+                  workOrder.status === 'Cửa hàng đã xử lý') && (
+                  <StoreSelfHandlePanel
+                    workOrder={workOrder}
+                    externalPhotos={photos}
+                    canEdit={canChtManageThisStore}
+                    isDbLocked={readOnly}
+                    onSuccessToast={onSuccessToast}
+                    onErrorToast={onError}
+                    onCompleted={onWorkOrderUpdated}
+                  />
+                )}
+
+                {/* Khối thông tin Cửa hàng từ chối */}
+                {(workOrder.status === 'Cửa hàng từ chối' ||
+                  (workOrder.status as string) === 'Bị từ chối') && (
+                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5">
+                    <div className="font-black flex items-center gap-1.5 text-rose-800">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>Cửa hàng trưởng đã từ chối yêu cầu này</span>
+                    </div>
+                    <p className="text-xs text-rose-900 whitespace-pre-wrap">
+                      <strong>Lý do:</strong>{' '}
+                      {workOrder.triageNote?.trim() || 'Không ghi rõ lý do.'}
+                    </p>
+                    {(workOrder.triageByName || workOrder.triageAt) && (
+                      <div className="text-[11px] text-rose-700">
+                        {workOrder.triageByName ? `Người từ chối: ${workOrder.triageByName}` : ''}
+                        {workOrder.triageByName && workOrder.triageAt ? ' • ' : ''}
+                        {workOrder.triageAt ? formatDateTime(workOrder.triageAt) : ''}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2251,7 +2787,11 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       <span className="text-xs font-bold text-slate-500 uppercase tracking-wider block">
                         Kỹ thuật viên phụ trách
                       </span>
-                      <AcknowledgmentBadge workOrder={workOrder} />
+                      {workOrder.status === 'Mới' ? (
+                        <NewOrderStageBadge workOrder={workOrder} />
+                      ) : (
+                        <AcknowledgmentBadge workOrder={workOrder} />
+                      )}
                     </div>
 
                     {/* Assignee Display Badge */}
@@ -2750,11 +3290,11 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                               {rec.type === 'assign'
                                 ? 'Đã gửi giao việc'
                                 : rec.type === 'pending_approval'
-                                ? 'Đã gửi duyệt'
+                                ? 'Đã gửi nghiệm thu'
                                 : rec.type === 'rework_requested'
                                 ? 'Đã báo làm lại'
                                 : rec.type === 'approved'
-                                ? 'Đã báo duyệt xong'
+                                ? 'Đã báo nghiệm thu xong'
                                 : 'Đã gửi nhắc việc'}:
                             </span>{' '}
                             {rec.recipientName} bởi {rec.sentByName}
@@ -2874,7 +3414,16 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               <PhotoSection
                 workOrderId={workOrder.id}
                 photos={photos}
-                canUpload={!isReadOnlyEditor && (isAdmin || isTechnician || workOrder.requesterId === userProfile?.uid)}
+                canUpload={
+                  !isReadOnlyEditor &&
+                  !isStoreClosedOrder &&
+                  (isAdmin ||
+                    isTechnician ||
+                    workOrder.requesterId === userProfile?.uid ||
+                    (canChtManageThisStore &&
+                      (workOrder.status === 'Cửa hàng tự xử lý' ||
+                        (workOrder.status as string) === 'Cửa hàng đang tự xử lý')))
+                }
                 onPhotoAdded={() => onSuccessToast('Đã lưu ảnh hiện trường')}
                 onPhotoDeleted={() => onSuccessToast('Đã xóa ảnh')}
                 onError={onError}
@@ -2886,8 +3435,15 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 workOrderId={workOrder.id}
                 workOrderCode={workOrder.code}
                 videos={videos}
-                canUpload={!readOnly && !isViewer && (isAdmin || (!isFinishedOrder && (isTechnician || isRequester)))}
-                isFinishedOrder={isFinishedOrder}
+                canUpload={
+                  !readOnly &&
+                  !isViewer &&
+                  !isStoreClosedOrder &&
+                  workOrder.status !== 'Cửa hàng tự xử lý' &&
+                  (workOrder.status as string) !== 'Cửa hàng đang tự xử lý' &&
+                  (isAdmin || (!isFinishedOrder && (isTechnician || isRequester)))
+                }
+                isFinishedOrder={isFinishedOrder || isStoreClosedOrder}
                 onVideoAdded={(phase) =>
                   onSuccessToast(
                     `Đã tải và lưu video ${phase === 'before' ? 'Trước khi làm' : 'Sau khi làm'} thành công`
@@ -3115,7 +3671,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       {isFinishedOrder && !isAdmin
                         ? 'Việc đã hoàn thành, chỉ admin được sửa chi phí công việc.'
                         : isTechReadOnly
-                        ? 'Công việc đang chờ duyệt — không thể chỉnh sửa chi phí.'
+                        ? 'Công việc đang chờ nghiệm thu — không thể chỉnh sửa chi phí.'
                         : isTechnician
                         ? 'Bạn chỉ có thể nhập chi phí cho công việc được phân công trực tiếp cho bạn.'
                         : 'Chỉ Kỹ thuật viên phụ trách hoặc Quản trị viên mới có quyền cập nhật chi phí công việc.'}
@@ -3220,7 +3776,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                   className="flex-1 min-h-[48px] px-4 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-600/25 active:scale-98 transition-all touch-manipulation"
                 >
                   <CheckCircle2 className="w-5 h-5 text-white" />
-                  <span>Duyệt hoàn thành</span>
+                  <span>Nghiệm thu hoàn thành</span>
                 </button>
 
                 <button
@@ -3359,6 +3915,152 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         onConfirm={handleDelete}
         onCancel={() => setShowDeleteConfirm(false)}
       />
+
+      {/* Admin Reopen Work Order Confirmation Dialog */}
+      <ConfirmDialog
+        isOpen={reopenTargetStatus !== null}
+        title="Mở lại công việc?"
+        message={
+          reopenTargetStatus
+            ? `Bạn có chắc chắn muốn mở lại công việc "${workOrder.code}" và chuyển từ "${getWorkOrderStatusLabel(workOrder.status)}" sang "${getWorkOrderStatusLabel(reopenTargetStatus)}"?`
+            : ''
+        }
+        confirmText="Xác nhận mở lại"
+        isLoading={isReopening}
+        onConfirm={handleAdminConfirmReopen}
+        onCancel={() => setReopenTargetStatus(null)}
+      />
+
+      {/* Admin Cancel Work Order Modal (Mandatory Reason) */}
+      {showCancelAdminModal && isAdmin && (
+        <div className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white max-w-sm w-full rounded-3xl p-5 shadow-2xl border border-rose-200 space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-center gap-2.5 text-rose-600">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 flex items-center justify-center shrink-0">
+                <Ban className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">Hủy công việc</h3>
+                <p className="text-[11px] text-slate-500">
+                  Mã {workOrder.code} • Hiện tại: {getWorkOrderStatusLabel(workOrder.status)}
+                </p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Công việc sẽ được chuyển sang trạng thái <strong>Đã hủy</strong> và ghi nhận vào lịch sử. Vui lòng nhập lý do hủy:
+            </p>
+
+            <textarea
+              rows={3}
+              required
+              value={cancelAdminReason}
+              onChange={(e) => setCancelAdminReason(e.target.value)}
+              placeholder="VD: Trùng yêu cầu khác / Cửa hàng báo không còn sự cố..."
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:ring-2 focus:ring-rose-500"
+            />
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCancelAdminModal(false);
+                  setCancelAdminReason('');
+                }}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-200 text-slate-700 font-bold text-xs hover:bg-slate-50"
+              >
+                Quay lại
+              </button>
+              <button
+                type="button"
+                disabled={isCancelingAdmin || !cancelAdminReason.trim()}
+                onClick={handleAdminConfirmCancel}
+                className="flex-1 min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs disabled:opacity-50 shadow-md shadow-rose-600/20"
+              >
+                {isCancelingAdmin ? 'Đang hủy...' : 'Xác nhận hủy'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Advanced Status Override Modal (Mandatory Reason) */}
+      {showAdvancedStatusModal && isAdmin && (
+        <div className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white max-w-md w-full rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4 animate-in zoom-in-95 duration-150">
+            <div className="flex items-center gap-2.5 text-slate-800">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <SlidersHorizontal className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">Sửa trạng thái nâng cao</h3>
+                <p className="text-[11px] text-slate-500">
+                  Mã {workOrder.code} • Hiện tại: <strong>{getWorkOrderStatusLabel(workOrder.status)}</strong>
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
+              Dành cho quản trị viên điều chỉnh trạng thái ngoài luồng bước chuẩn. Thao tác sẽ được ghi vào lịch sử công việc kèm lý do.
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 block">Trạng thái mới</label>
+              <select
+                value={advancedTargetStatus}
+                onChange={(e) => setAdvancedTargetStatus(e.target.value as WorkOrderStatus)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-800 bg-white focus:ring-2 focus:ring-blue-500"
+              >
+                {adminAdvancedStatusOptions.map((st) => (
+                  <option key={st} value={st} disabled={st === workOrder.status}>
+                    {getWorkOrderStatusLabel(st)}
+                    {st === workOrder.status ? ' (đang chọn)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 block">
+                Lý do thay đổi <span className="text-rose-600">*</span>
+              </label>
+              <textarea
+                rows={3}
+                required
+                value={advancedStatusReason}
+                onChange={(e) => setAdvancedStatusReason(e.target.value)}
+                placeholder="Nhập lý do cụ thể khi đổi trạng thái thủ công..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAdvancedStatusModal(false);
+                  setAdvancedStatusReason('');
+                }}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-200 text-slate-700 font-bold text-xs hover:bg-slate-50"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                disabled={
+                  isSavingAdvancedStatus ||
+                  !advancedStatusReason.trim() ||
+                  advancedTargetStatus === workOrder.status
+                }
+                onClick={handleAdminConfirmAdvancedStatus}
+                className="flex-1 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs disabled:opacity-50 shadow-md shadow-blue-600/20"
+              >
+                {isSavingAdvancedStatus ? 'Đang lưu...' : 'Xác nhận đổi trạng thái'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {isZaloModalOpen && (
         <ZaloShareModal

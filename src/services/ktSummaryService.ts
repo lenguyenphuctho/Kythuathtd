@@ -759,13 +759,31 @@ export function buildKtSummaryPayload(params: {
     }> = [];
 
     for (const wo of siteOrders) {
-      const completed = isWorkOrderCompleted(wo);
+      // 'Cửa hàng từ chối' (hoặc 'Bị từ chối' cũ) và 'Đã hủy': KHÔNG tính vào số liệu, KHÔNG đưa vào openJobs/viec
+      if (
+        wo.status === 'Cửa hàng từ chối' ||
+        (wo.status as string) === 'Bị từ chối' ||
+        wo.status === 'Đã hủy'
+      ) {
+        continue;
+      }
+
+      const isStoreSelfHandledDone = wo.status === 'Cửa hàng đã xử lý';
+      const completed = isWorkOrderCompleted(wo) || isStoreSelfHandledDone;
       const dueYmd = getWorkOrderDueYmd(wo.dueDate) || null;
       const isOverdue = isWorkOrderOverdue(wo, todayHcm);
       const createdMs = parseTimestampMs(wo.createdAt);
       const ngayTao = toHoChiMinhYmd(wo.createdAt) || todayHcm;
       const nguoiPhuTrach = formatAssigneeNamesNoEmail(wo, userNameByUid);
       const displayStatus = getDisplayStatus(wo.status);
+
+      // Map tên trạng thái hiển thị cho VHMN (giữ nguyên cấu trúc JSON)
+      const vhmnStatusLabel =
+        wo.status === 'Chờ CHT xác nhận'
+          ? 'Chờ cửa hàng trưởng xác nhận'
+          : wo.status === 'Cửa hàng tự xử lý' || (wo.status as string) === 'Cửa hàng đang tự xử lý'
+          ? 'Cửa hàng đang tự xử lý'
+          : displayStatus;
 
       if (wo.status === 'Mới') counts.moi += 1;
       else if (wo.status === 'Đang xử lý' || wo.status === 'Đã duyệt')
@@ -786,7 +804,7 @@ export function buildKtSummaryPayload(params: {
             job: {
               id: wo.id,
               title: wo.title || '',
-              status: displayStatus,
+              status: vhmnStatusLabel,
               priority: wo.priority,
               dueDate: dueYmd,
               overdue: isOverdue,
@@ -803,7 +821,7 @@ export function buildKtSummaryPayload(params: {
             ma: wo.code || wo.id,
             tieuDe: wo.title || '',
             uuTien: mapPriorityLabel(wo.priority),
-            trangThai: displayStatus,
+            trangThai: vhmnStatusLabel,
             nguoiPhuTrach,
             ngayTao,
             han: dueYmd,
@@ -811,12 +829,13 @@ export function buildKtSummaryPayload(params: {
           },
         });
       } else {
-        const doneIso =
-          wo.completedAt ||
-          wo.approvedAt ||
-          wo.closedAt ||
-          wo.updatedAt ||
-          wo.createdAt;
+        const doneIso = isStoreSelfHandledDone
+          ? wo.selfHandledAt || wo.updatedAt || wo.createdAt
+          : wo.completedAt ||
+            wo.approvedAt ||
+            wo.closedAt ||
+            wo.updatedAt ||
+            wo.createdAt;
         const doneMs = parseTimestampMs(doneIso);
         const ngayXong = toHoChiMinhYmd(doneIso);
 
@@ -834,7 +853,7 @@ export function buildKtSummaryPayload(params: {
             ma: wo.code || wo.id,
             tieuDe: wo.title || '',
             uuTien: mapPriorityLabel(wo.priority),
-            trangThai: displayStatus,
+            trangThai: vhmnStatusLabel,
             nguoiPhuTrach,
             ngayTao,
             han: dueYmd,

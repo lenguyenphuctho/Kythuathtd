@@ -1,4 +1,4 @@
-import { WorkOrderPriority, WorkOrderStatus, EquipmentStatus, UserRole } from '../types';
+import { WorkOrderPriority, WorkOrderStatus, EquipmentStatus, UserRole, getWorkOrderStatusLabel } from '../types';
 
 /**
  * Format currency strictly as "55.000 ₫" or "0 ₫"
@@ -183,51 +183,120 @@ export function getStatusMeta(status: WorkOrderStatus | string): {
   badgeClass: string;
   bgLight: string;
 } {
+  const label = getWorkOrderStatusLabel(status);
   switch (status) {
+    case 'Chờ CHT xác nhận':
+      return {
+        label,
+        badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
+        bgLight: 'bg-amber-50',
+      };
     case 'Mới':
       return {
-        label: 'Mới tạo',
+        label,
         badgeClass: 'bg-sky-100 text-sky-800 border-sky-300',
         bgLight: 'bg-sky-50',
       };
     case 'Đã duyệt':
       return {
-        label: 'Đã duyệt',
+        label,
         badgeClass: 'bg-indigo-100 text-indigo-800 border-indigo-300',
         bgLight: 'bg-indigo-50',
       };
     case 'Đang xử lý':
       return {
-        label: 'Đang xử lý',
+        label,
         badgeClass: 'bg-amber-100 text-amber-800 border-amber-300',
         bgLight: 'bg-amber-50',
       };
     case 'Chờ vật tư':
       return {
-        label: 'Chờ vật tư',
+        label,
         badgeClass: 'bg-purple-100 text-purple-800 border-purple-300',
         bgLight: 'bg-purple-50',
       };
     case 'Chờ duyệt':
       return {
-        label: 'Chờ duyệt',
+        label,
         badgeClass: 'bg-orange-100 text-orange-800 border-orange-300',
         bgLight: 'bg-orange-50',
       };
     case 'Hoàn thành':
     case 'Đã đóng':
       return {
-        label: 'Hoàn thành',
+        label,
         badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
         bgLight: 'bg-emerald-50',
       };
+    case 'Cửa hàng tự xử lý':
+    case 'Cửa hàng đang tự xử lý':
+      return {
+        label,
+        badgeClass: 'bg-cyan-100 text-cyan-800 border-cyan-300',
+        bgLight: 'bg-cyan-50',
+      };
+    case 'Cửa hàng đã xử lý':
+      return {
+        label,
+        badgeClass: 'bg-teal-100 text-teal-800 border-teal-300',
+        bgLight: 'bg-teal-50',
+      };
+    case 'Cửa hàng từ chối':
+    case 'Bị từ chối':
+      return {
+        label,
+        badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+        bgLight: 'bg-rose-50',
+      };
+    case 'Đã hủy':
+      return {
+        label,
+        badgeClass: 'bg-slate-200 text-slate-700 border-slate-300',
+        bgLight: 'bg-slate-50',
+      };
     default:
       return {
-        label: status,
+        label,
         badgeClass: 'bg-gray-100 text-gray-800 border-gray-300',
         bgLight: 'bg-gray-50',
       };
   }
+}
+
+export function getWaitingDurationInfo(createdAt?: string): {
+  text: string;
+  isLongWait: boolean;
+  diffHours: number;
+} {
+  if (!createdAt) {
+    return { text: 'vừa gửi', isLongWait: false, diffHours: 0 };
+  }
+  const createdMs = new Date(createdAt).getTime();
+  if (Number.isNaN(createdMs)) {
+    return { text: 'vừa gửi', isLongWait: false, diffHours: 0 };
+  }
+  const diffMs = Math.max(0, Date.now() - createdMs);
+  const diffMins = Math.floor(diffMs / 60000);
+  const diffHours = diffMs / (1000 * 60 * 60);
+  const isLongWait = diffMs > 24 * 60 * 60 * 1000;
+
+  if (diffMins < 1) {
+    return { text: 'vừa gửi', isLongWait: false, diffHours };
+  }
+  if (diffMins < 60) {
+    return { text: `chờ ${diffMins} phút`, isLongWait: false, diffHours };
+  }
+  const hours = Math.floor(diffMins / 60);
+  if (hours < 24) {
+    return { text: `chờ ${hours} giờ`, isLongWait: false, diffHours };
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return {
+    text: remHours > 0 ? `chờ ${days} ngày ${remHours} giờ` : `chờ ${days} ngày`,
+    isLongWait,
+    diffHours,
+  };
 }
 
 export function getEquipmentStatusMeta(status: EquipmentStatus): {
@@ -266,6 +335,8 @@ export function getRoleName(role?: UserRole): string {
       return 'Kỹ thuật viên';
     case 'requester':
       return 'Người yêu cầu';
+    case 'storeStaff':
+      return 'Nhân viên cửa hàng';
     case 'viewer':
       return 'Người xem';
     default:
@@ -281,6 +352,8 @@ export function getRoleBadgeClass(role?: UserRole): string {
       return 'bg-blue-100 text-blue-800 border-blue-200';
     case 'requester':
       return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+    case 'storeStaff':
+      return 'bg-teal-100 text-teal-800 border-teal-200';
     case 'viewer':
       return 'bg-slate-100 text-slate-800 border-slate-200';
     default:

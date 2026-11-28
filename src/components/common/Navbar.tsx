@@ -1,5 +1,5 @@
 import React from 'react';
-import { Wrench, LogOut, ShieldCheck, UserCheck, Eye, HardHat, RefreshCw, Bell } from 'lucide-react';
+import { Wrench, LogOut, ShieldCheck, UserCheck, Eye, HardHat, RefreshCw, Bell, Store } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { RoleBadge } from './Badge';
 
@@ -7,12 +7,18 @@ interface NavbarProps {
   onSync?: () => void;
   isSyncing?: boolean;
   onOpenNotificationSettings?: () => void;
+  isToolKitsActive?: boolean;
+  hasToolKitAlert?: boolean;
+  onOpenToolKits?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
   onSync,
   isSyncing = false,
   onOpenNotificationSettings,
+  isToolKitsActive = false,
+  hasToolKitAlert = false,
+  onOpenToolKits,
 }) => {
   const { userProfile, logout } = useAuth();
 
@@ -24,6 +30,8 @@ export const Navbar: React.FC<NavbarProps> = ({
         return <HardHat className="w-4 h-4 text-blue-600" />;
       case 'requester':
         return <UserCheck className="w-4 h-4 text-emerald-600" />;
+      case 'storeStaff':
+        return <Store className="w-4 h-4 text-teal-600" />;
       default:
         return <Eye className="w-4 h-4 text-slate-600" />;
     }
@@ -51,7 +59,26 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* User profile & actions */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
+          {onOpenToolKits && (
+            <button
+              type="button"
+              onClick={onOpenToolKits}
+              title="Đồ nghề & Thiết bị"
+              className={`relative md:hidden inline-flex items-center gap-1.5 px-2.5 min-h-[38px] rounded-xl text-xs font-semibold border transition-colors active:scale-95 touch-manipulation ${
+                isToolKitsActive
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>Đồ nghề</span>
+              {hasToolKitAlert && (
+                <span className="w-2 h-2 rounded-full bg-rose-600 ring-2 ring-white" />
+              )}
+            </button>
+          )}
+
           {onSync && (
             <button
               onClick={onSync}
@@ -78,17 +105,17 @@ export const Navbar: React.FC<NavbarProps> = ({
                 {userProfile.photoURL ? (
                   <img
                     src={userProfile.photoURL}
-                    alt={userProfile.displayName}
+                    alt={userProfile.displayName || userProfile.email || 'Người dùng'}
                     className="w-9 h-9 rounded-full ring-2 ring-slate-100 object-cover"
                   />
                 ) : (
                   <div className="w-9 h-9 rounded-full bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-sm">
-                    {userProfile.displayName.charAt(0).toUpperCase()}
+                    {(userProfile.displayName || userProfile.email || 'U').charAt(0).toUpperCase()}
                   </div>
                 )}
                 <div className="hidden md:block text-left">
                   <div className="text-xs font-semibold text-slate-800 flex items-center gap-1">
-                    {userProfile.displayName}
+                    {userProfile.displayName || userProfile.email || 'Người dùng'}
                     {getRoleIcon()}
                   </div>
                   <div className="mt-0.5">

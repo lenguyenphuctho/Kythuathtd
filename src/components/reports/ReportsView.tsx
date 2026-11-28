@@ -41,7 +41,7 @@ import {
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
   isWorkOrderAssignedTo,
-  getDisplayStatus,
+  getWorkOrderStatusLabel,
   getPlanType,
   WorkOrderRequestOrigin,
 } from '../../types';
@@ -265,7 +265,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         origin,
         storeDisplay,
         priorityLabel,
-        getDisplayStatus(wo.status),
+        getWorkOrderStatusLabel(wo.status),
         loc?.name || 'Chưa gán',
         assigneeDisplay,
         wo.requesterName || '-',

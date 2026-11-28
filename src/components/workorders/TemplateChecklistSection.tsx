@@ -44,6 +44,7 @@ import {
   processChecklistImage,
   ChecklistImageProcessResult,
 } from '../../utils/imageCompressor';
+import { PHOTO_STORAGE } from '../../config/photoStorage';
 import {
   MAX_CHECKLIST_PHOTOS_PER_PHASE,
   uploadChecklistPhoto,
@@ -64,6 +65,7 @@ interface TemplateChecklistSectionProps {
   canEdit: boolean;
   canEditPhotos?: boolean;
   isSubmittingApproval?: boolean;
+  onPhotoActivityChange?: (state: { hasBusyPhoto: boolean; hasErrorPhoto: boolean }) => void;
   onSubmitForApproval: (
     summary: TemplateChecklistSummary,
     latestMap: Record<string, TemplateChecklistResultEntry>
@@ -71,6 +73,20 @@ interface TemplateChecklistSectionProps {
   onError: (msg: string) => void;
   onSuccessToast: (msg: string) => void;
 }
+
+interface LocalChecklistPhotoTask {
+  id: string;
+  itemKey: string;
+  phase: WorkOrderPhotoPhase;
+  file: File;
+  processed?: ChecklistImageProcessResult;
+  status: 'compressing' | 'uploading' | 'error';
+  percent: number;
+  statusText: string;
+  error?: string;
+}
+
+let checklistTaskCounter = 0;
 
 interface GroupedSection {
   groupId: string;
@@ -118,11 +134,13 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
   canEdit,
   canEditPhotos,
   isSubmittingApproval = false,
+  onPhotoActivityChange,
   onSubmitForApproval,
   onError,
   onSuccessToast,
 }) => {
   const { userProfile, isAdmin } = useAuth();
+  const isFirestoreStorage = PHOTO_STORAGE === 'firestore';
   const isOrderLocked = ['Chờ duyệt', 'Hoàn thành', 'Đã đóng'].includes(workOrder.status);
   const effectiveCanEditPhotos =
     typeof canEditPhotos === 'boolean' ? canEditPhotos : Boolean(canEdit && !isOrderLocked);
@@ -156,23 +174,13 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
   const [expandedItems, setExpandedItems] = useState<Set<string>>(() => new Set());
   const itemRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
-  // Photo upload, retry & original-res preview state per checklist item + phase
-  const [uploadingPhotoState, setUploadingPhotoState] = useState<{
-    itemKey: string;
-    phase: WorkOrderPhotoPhase;
-    percent: number;
-    statusText: string;
-  } | null>(null);
-  const [failedPhotoUpload, setFailedPhotoUpload] = useState<{
-    itemKey: string;
-    phase: WorkOrderPhotoPhase;
-    processed: ChecklistImageProcessResult;
-    error: string;
-  } | null>(null);
+  // Photo local processing/error tasks & preview state per checklist item + phase
+  const [localPhotoTasks, setLocalPhotoTasks] = useState<LocalChecklistPhotoTask[]>([]);
+  const localTasksRef = useRef<LocalChecklistPhotoTask[]>([]);
   const [previewPhoto, setPreviewPhoto] = useState<WorkOrderPhoto | null>(null);
   const [previewOriginalUrl, setPreviewOriginalUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewDriveNotice, setPreviewDriveNotice] = useState(false);
   const [previewReloadSeed, setPreviewReloadSeed] = useState(0);
   const [deletingPhotoId, setDeletingPhotoId] = useState<string | null>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -486,15 +494,48 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
     }, 80);
   };
 
-  // Fetch original full-res image through server proxy only when a Drive photo is enlarged
+  // Notify parent modal when checklist photo tasks are busy or have errors
+  const hasBusyPhoto = useMemo(
+    () => localPhotoTasks.some((t) => t.status === 'compressing' || t.status === 'uploading'),
+    [localPhotoTasks]
+  );
+  const hasErrorPhoto = useMemo(
+    () => localPhotoTasks.some((t) => t.status === 'error'),
+    [localPhotoTasks]
+  );
+
+  useEffect(() => {
+    onPhotoActivityChange?.({ hasBusyPhoto, hasErrorPhoto });
+  }, [hasBusyPhoto, hasErrorPhoto, onPhotoActivityChange]);
+
+  // Reset local photo tasks if switching workOrder
+  useEffect(() => {
+    setLocalPhotoTasks([]);
+    localTasksRef.current = [];
+  }, [workOrder.id]);
+
+  // Lightbox preview: dùng imageData/dataUrl trực tiếp nếu có; chỉ gọi Drive khi ảnh thuộc Drive & đang bật chế độ 'drive'
   useEffect(() => {
     let activeObjectUrl: string | null = null;
     const controller = new AbortController();
 
     setPreviewOriginalUrl(null);
-    setPreviewError(null);
+    setPreviewDriveNotice(false);
 
-    if (!previewPhoto || previewPhoto.storage !== 'drive' || !previewPhoto.driveFileId) {
+    if (!previewPhoto) {
+      setPreviewLoading(false);
+      return () => controller.abort();
+    }
+
+    if (previewPhoto.imageData || previewPhoto.dataUrl) {
+      setPreviewOriginalUrl(previewPhoto.imageData || previewPhoto.dataUrl || null);
+      setPreviewLoading(false);
+      return () => controller.abort();
+    }
+
+    if (!previewPhoto.driveFileId || isFirestoreStorage) {
+      setPreviewOriginalUrl(previewPhoto.thumb || null);
+      setPreviewDriveNotice(Boolean(previewPhoto.driveFileId));
       setPreviewLoading(false);
       return () => controller.abort();
     }
@@ -511,7 +552,8 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
       })
       .catch((err: any) => {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
-        setPreviewError(err?.message || 'Không thể tải ảnh gốc từ Google Drive.');
+        setPreviewOriginalUrl(previewPhoto.thumb || null);
+        setPreviewDriveNotice(true);
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -525,11 +567,29 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
         URL.revokeObjectURL(activeObjectUrl);
       }
     };
-  }, [previewPhoto?.id, previewPhoto?.driveFileId, previewReloadSeed, workOrder.id]);
+  }, [
+    previewPhoto?.id,
+    previewPhoto?.imageData,
+    previewPhoto?.dataUrl,
+    previewPhoto?.driveFileId,
+    previewReloadSeed,
+    workOrder.id,
+    isFirestoreStorage,
+  ]);
+
+  const updateLocalTasks = (
+    updater: (prev: LocalChecklistPhotoTask[]) => LocalChecklistPhotoTask[]
+  ) => {
+    setLocalPhotoTasks((prev) => {
+      const next = updater(prev);
+      localTasksRef.current = next;
+      return next;
+    });
+  };
 
   // Photo handlers per checklist item & phase (Trước / Sau)
   const triggerItemCamera = (itemKey: string, phase: WorkOrderPhotoPhase) => {
-    if (!effectiveCanEditPhotos || uploadingPhotoState) return;
+    if (!effectiveCanEditPhotos || hasBusyPhoto) return;
     targetPhotoTargetRef.current = { itemKey, phase };
     if (cameraInputRef.current) {
       cameraInputRef.current.value = '';
@@ -538,7 +598,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
   };
 
   const triggerItemLibrary = (itemKey: string, phase: WorkOrderPhotoPhase) => {
-    if (!effectiveCanEditPhotos || uploadingPhotoState) return;
+    if (!effectiveCanEditPhotos || hasBusyPhoto) return;
     targetPhotoTargetRef.current = { itemKey, phase };
     if (libraryInputRef.current) {
       libraryInputRef.current.value = '';
@@ -546,18 +606,57 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
     }
   };
 
-  const uploadSingleProcessedPhoto = async (
-    itemKey: string,
-    phase: WorkOrderPhotoPhase,
-    processed: ChecklistImageProcessResult
-  ): Promise<boolean> => {
-    setFailedPhotoUpload(null);
-    setUploadingPhotoState({
-      itemKey,
-      phase,
-      percent: 12,
-      statusText: `Đang tải ảnh ${phase === 'before' ? 'Trước' : 'Sau'} lên Drive...`,
-    });
+  const runChecklistPhotoTask = async (task: LocalChecklistPhotoTask): Promise<boolean> => {
+    const { id: taskId, itemKey, phase, file } = task;
+    let processed = task.processed;
+
+    if (!processed) {
+      updateLocalTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                status: 'compressing',
+                percent: 10,
+                statusText: 'Đang xử lý ảnh...',
+                error: undefined,
+              }
+            : t
+        )
+      );
+
+      try {
+        processed = await processChecklistImage(file, PHOTO_STORAGE);
+      } catch (procErr: any) {
+        const msg = procErr?.message || 'Không thể xử lý tệp ảnh đã chọn.';
+        updateLocalTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId
+              ? { ...t, status: 'error', percent: 0, statusText: 'Lỗi', error: msg }
+              : t
+          )
+        );
+        onError(msg);
+        return false;
+      }
+    }
+
+    updateLocalTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              processed,
+              status: 'uploading',
+              percent: isFirestoreStorage ? 70 : 15,
+              statusText: isFirestoreStorage
+                ? 'Đang xử lý ảnh...'
+                : `Đang tải ảnh ${phase === 'before' ? 'Trước' : 'Sau'} lên Drive...`,
+              error: undefined,
+            }
+          : t
+      )
+    );
 
     try {
       await uploadChecklistPhoto({
@@ -565,34 +664,54 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
         itemNo: itemKey,
         phase,
         processed,
+        takenByName: userProfile?.displayName || userProfile?.email || 'Kỹ thuật viên',
         onProgress: (p) => {
-          setUploadingPhotoState({
-            itemKey,
-            phase,
-            percent: p.percent,
-            statusText: p.statusText,
-          });
+          updateLocalTasks((prev) =>
+            prev.map((t) =>
+              t.id === taskId && t.status === 'uploading'
+                ? {
+                    ...t,
+                    percent: p.percent,
+                    statusText: isFirestoreStorage ? 'Đang xử lý ảnh...' : p.statusText,
+                  }
+                : t
+            )
+          );
         },
       });
+      updateLocalTasks((prev) => prev.filter((t) => t.id !== taskId));
       return true;
     } catch (err: any) {
-      const msg = err?.message || 'Không thể tải ảnh lên Google Drive.';
-      setFailedPhotoUpload({
-        itemKey,
-        phase,
-        processed,
-        error: msg,
-      });
+      const msg =
+        err?.message ||
+        (isFirestoreStorage
+          ? 'Không thể lưu ảnh vào cơ sở dữ liệu.'
+          : 'Không thể tải ảnh lên Google Drive.');
+      updateLocalTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                processed,
+                status: 'error',
+                percent: 0,
+                statusText: 'Lỗi',
+                error: msg,
+              }
+            : t
+        )
+      );
       onError(msg);
       return false;
     }
   };
 
   const handleItemPhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
+    // QUAN TRỌNG: Sao chép FileList sang mảng TRƯỚC khi đặt e.target.value = ''
+    const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
     const target = targetPhotoTargetRef.current;
     e.target.value = '';
-    if (!files || files.length === 0 || !target) return;
+    if (selectedFiles.length === 0 || !target) return;
 
     const { itemKey, phase } = target;
     targetPhotoTargetRef.current = null;
@@ -605,67 +724,74 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
       onError('Phiếu đang khóa hoặc bạn không có quyền thêm ảnh.');
       return;
     }
-    if (uploadingPhotoState) return;
+    if (hasBusyPhoto) return;
 
     const existingSlot = (photosByItemKey[itemKey] || []).filter((p) => p.phase === phase);
-    const remaining = MAX_CHECKLIST_PHOTOS_PER_PHASE - existingSlot.length;
+    const localSlot = localTasksRef.current.filter(
+      (t) => t.itemKey === itemKey && t.phase === phase
+    );
+    const remaining = MAX_CHECKLIST_PHOTOS_PER_PHASE - (existingSlot.length + localSlot.length);
     const phaseLabel = phase === 'before' ? 'Trước' : 'Sau';
     if (remaining <= 0) {
       onError(`Mỗi mục chỉ lưu tối đa ${MAX_CHECKLIST_PHOTOS_PER_PHASE} ảnh "${phaseLabel}".`);
       return;
     }
 
-    const chosen = Array.from(files).slice(0, remaining);
-    if (files.length > remaining) {
-      onError(`Chỉ còn trống ${remaining} ô ảnh "${phaseLabel}" (tối đa ${MAX_CHECKLIST_PHOTOS_PER_PHASE} ảnh).`);
+    const chosen = selectedFiles.slice(0, remaining);
+    if (selectedFiles.length > remaining) {
+      onError(
+        `Chỉ còn trống ${remaining} ô ảnh "${phaseLabel}" (tối đa ${MAX_CHECKLIST_PHOTOS_PER_PHASE} ảnh).`
+      );
     }
 
+    const validFiles = chosen.filter((f) => {
+      if (f.type && !f.type.startsWith('image/')) {
+        onError(`Tệp "${f.name}" không phải định dạng ảnh hợp lệ.`);
+        return false;
+      }
+      return true;
+    });
+    if (validFiles.length === 0) return;
+
+    const newTasks: LocalChecklistPhotoTask[] = validFiles.map((file) => {
+      checklistTaskCounter += 1;
+      return {
+        id: `chk_photo_${Date.now()}_${checklistTaskCounter}`,
+        itemKey,
+        phase,
+        file,
+        status: 'compressing',
+        percent: 5,
+        statusText: 'Đang xử lý ảnh...',
+      };
+    });
+
+    updateLocalTasks((prev) => [...prev, ...newTasks]);
+
     let uploaded = 0;
-    try {
-      for (const file of chosen) {
-        setFailedPhotoUpload(null);
-        setUploadingPhotoState({
-          itemKey,
-          phase,
-          percent: 5,
-          statusText: 'Đang xoay chuẩn & nén ảnh...',
-        });
+    for (const task of newTasks) {
+      const ok = await runChecklistPhotoTask(task);
+      if (ok) uploaded++;
+    }
 
-        let processed: ChecklistImageProcessResult;
-        try {
-          processed = await processChecklistImage(file);
-        } catch (procErr: any) {
-          onError(procErr?.message || 'Không thể xử lý tệp ảnh đã chọn.');
-          break;
-        }
-
-        const ok = await uploadSingleProcessedPhoto(itemKey, phase, processed);
-        if (!ok) {
-          break;
-        }
-        uploaded++;
-      }
-
-      if (uploaded > 0) {
-        onSuccessToast(`Đã thêm ${uploaded} ảnh "${phaseLabel}" cho mục #${itemKey}`);
-      }
-    } finally {
-      setUploadingPhotoState(null);
+    if (uploaded > 0) {
+      onSuccessToast(`Đã thêm ${uploaded} ảnh "${phaseLabel}" cho mục #${itemKey}`);
     }
   };
 
-  const handleRetryFailedPhotoUpload = async () => {
-    if (!failedPhotoUpload || uploadingPhotoState || !effectiveCanEditPhotos) return;
-    const { itemKey, phase, processed } = failedPhotoUpload;
-    try {
-      const ok = await uploadSingleProcessedPhoto(itemKey, phase, processed);
-      if (ok) {
-        const phaseLabel = phase === 'before' ? 'Trước' : 'Sau';
-        onSuccessToast(`Đã tải lại ảnh "${phaseLabel}" cho mục #${itemKey}`);
-      }
-    } finally {
-      setUploadingPhotoState(null);
+  const handleRetryLocalPhotoTask = async (taskId: string) => {
+    if (hasBusyPhoto || !effectiveCanEditPhotos) return;
+    const task = localTasksRef.current.find((t) => t.id === taskId);
+    if (!task) return;
+    const ok = await runChecklistPhotoTask(task);
+    if (ok) {
+      const phaseLabel = task.phase === 'before' ? 'Trước' : 'Sau';
+      onSuccessToast(`Đã lưu lại ảnh "${phaseLabel}" cho mục #${task.itemKey}`);
     }
+  };
+
+  const handleRemoveLocalPhotoTask = (taskId: string) => {
+    updateLocalTasks((prev) => prev.filter((t) => t.id !== taskId));
   };
 
   const handleDeleteItemPhoto = async (photo: WorkOrderPhoto) => {
@@ -687,7 +813,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
   };
 
   const handleTriggerSubmit = async () => {
-    if (!stats.allValid) return;
+    if (!stats.allValid || hasBusyPhoto || hasErrorPhoto) return;
     const flushed = await flushAllPending();
     if (!flushed) {
       onError('Chưa đồng bộ xong dữ liệu offline. Vui lòng kiểm tra mạng và thử lại.');
@@ -736,7 +862,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
         accept="image/*"
         capture="environment"
         onChange={handleItemPhotoSelected}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={libraryInputRef}
@@ -744,7 +870,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
         accept="image/*"
         multiple
         onChange={handleItemPhotoSelected}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* 1. CHECKLIST HEADER METADATA */}
@@ -1019,18 +1145,25 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                           : photo.phase === 'before'
                           ? 'Trước'
                           : 'Sau';
+                        const thumbSrc = photo.thumb || photo.imageData || photo.dataUrl || '';
                         return (
                           <button
                             key={photo.id}
                             type="button"
                             onClick={() => setPreviewPhoto(photo)}
-                            className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 hover:ring-2 hover:ring-blue-400 shrink-0"
+                            className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 hover:ring-2 hover:ring-blue-400 shrink-0 bg-slate-100"
                           >
-                            <img
-                              src={photo.thumb || photo.dataUrl}
-                              alt={`Mục ${key}`}
-                              className="w-full h-full object-cover"
-                            />
+                            {thumbSrc ? (
+                              <img
+                                src={thumbSrc}
+                                alt={`Mục ${key}`}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <span className="w-full h-full flex items-center justify-center p-1 text-[9px] font-semibold text-slate-600 text-center">
+                                Ảnh lưu ở Drive
+                              </span>
+                            )}
                             <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[9px] font-bold text-center py-0.5 leading-none">
                               {badgeText}
                             </span>
@@ -1121,8 +1254,11 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                     const beforePhotos = itemPhotos.filter((p) => p.phase === 'before');
                     const afterPhotos = itemPhotos.filter((p) => p.phase === 'after');
                     const legacyPhotos = itemPhotos.filter((p) => !p.phase || !p.storage);
-                    const isUploadingThisItem = uploadingPhotoState?.itemKey === key;
-                    const failedForThisItem = failedPhotoUpload?.itemKey === key ? failedPhotoUpload : null;
+                    const itemTasks = localPhotoTasks.filter((t) => t.itemKey === key);
+                    const activeItemTask = itemTasks.find(
+                      (t) => t.status === 'compressing' || t.status === 'uploading'
+                    );
+                    const itemFailedTasks = itemTasks.filter((t) => t.status === 'error');
                     const severity = entry?.severity;
                     const sevDef = severity ? SAFETY_SEVERITY_LEVELS[severity] : null;
                     const readingText = entry?.value ?? entry?.note ?? '';
@@ -1413,58 +1549,45 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                 )}
                               </div>
 
-                              {/* Active upload progress bar for this item */}
-                              {isUploadingThisItem && uploadingPhotoState && (
-                                <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 space-y-1.5">
-                                  <div className="flex items-center justify-between gap-2 text-xs">
-                                    <span className="font-bold text-blue-900 flex items-center gap-1.5 truncate">
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
-                                      <span className="truncate">{uploadingPhotoState.statusText}</span>
-                                    </span>
-                                    <span className="font-mono font-black text-blue-700 shrink-0">
-                                      {uploadingPhotoState.percent}%
-                                    </span>
+                              {/* Active photo status for this item */}
+                              {activeItemTask && (
+                                isFirestoreStorage ? (
+                                  <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 flex items-center gap-2 text-xs font-bold text-blue-900">
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                                    <span>Đang xử lý ảnh...</span>
                                   </div>
-                                  <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
-                                    <div
-                                      className="h-full bg-blue-600 rounded-full transition-all duration-200"
-                                      style={{ width: `${uploadingPhotoState.percent}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Retry banner retaining processed photo on upload failure */}
-                              {failedForThisItem && !isUploadingThisItem && (
-                                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 space-y-2">
-                                  <div className="flex items-start gap-2 text-xs text-rose-900">
-                                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                                    <div className="min-w-0 flex-1">
-                                      <div className="font-bold">
-                                        Tải ảnh {failedForThisItem.phase === 'before' ? 'Trước' : 'Sau'} thất bại
-                                      </div>
-                                      <p className="text-[11px] text-rose-700 mt-0.5 break-words">
-                                        {failedForThisItem.error}
-                                      </p>
+                                ) : (
+                                  <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2 text-xs">
+                                      <span className="font-bold text-blue-900 flex items-center gap-1.5 truncate">
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                                        <span className="truncate">{activeItemTask.statusText}</span>
+                                      </span>
+                                      <span className="font-mono font-black text-blue-700 shrink-0">
+                                        {activeItemTask.percent}%
+                                      </span>
+                                    </div>
+                                    <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                                      <div
+                                        className="h-full bg-blue-600 rounded-full transition-all duration-200"
+                                        style={{ width: `${activeItemTask.percent}%` }}
+                                      />
                                     </div>
                                   </div>
-                                  <div className="flex items-center justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => setFailedPhotoUpload(null)}
-                                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 touch-manipulation cursor-pointer"
-                                    >
-                                      Hủy ảnh này
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={Boolean(uploadingPhotoState)}
-                                      onClick={handleRetryFailedPhotoUpload}
-                                      className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-2xs touch-manipulation cursor-pointer disabled:opacity-50"
-                                    >
-                                      <RotateCcw className="w-3.5 h-3.5" />
-                                      <span>Thử lại</span>
-                                    </button>
+                                )
+                              )}
+
+                              {/* Summary warning banner when any photo task failed on this item */}
+                              {itemFailedTasks.length > 0 && !activeItemTask && (
+                                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 flex items-start gap-2">
+                                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-bold">
+                                      Có {itemFailedTasks.length} ảnh xử lý/lưu bị lỗi
+                                    </div>
+                                    <p className="text-[11px] text-rose-700 mt-0.5 break-words">
+                                      {itemFailedTasks[0].error || 'Vui lòng bấm Thử lại hoặc xóa ảnh lỗi.'}
+                                    </p>
                                   </div>
                                 </div>
                               )}
@@ -1474,11 +1597,14 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                 {(['before', 'after'] as WorkOrderPhotoPhase[]).map((phase) => {
                                   const isBefore = phase === 'before';
                                   const slotPhotos = isBefore ? beforePhotos : afterPhotos;
+                                  const slotTasks = itemTasks.filter((t) => t.phase === phase);
+                                  const totalInSlot = slotPhotos.length + slotTasks.length;
                                   const canAddToSlot =
                                     effectiveCanEditPhotos &&
-                                    slotPhotos.length < MAX_CHECKLIST_PHOTOS_PER_PHASE;
-                                  const isUploadingThisSlot =
-                                    isUploadingThisItem && uploadingPhotoState?.phase === phase;
+                                    totalInSlot < MAX_CHECKLIST_PHOTOS_PER_PHASE;
+                                  const isBusyThisSlot = slotTasks.some(
+                                    (t) => t.status === 'compressing' || t.status === 'uploading'
+                                  );
 
                                   return (
                                     <div
@@ -1510,8 +1636,8 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                         </span>
                                       </div>
 
-                                      {/* Thumbnails grid */}
-                                      {slotPhotos.length > 0 ? (
+                                      {/* Thumbnails grid (saved photos + processing/error cards) */}
+                                      {totalInSlot > 0 ? (
                                         <div className="grid grid-cols-2 gap-1.5">
                                           {slotPhotos.map((photo) => {
                                             const canDeleteThis =
@@ -1520,6 +1646,8 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                                 photo.takenBy === userProfile?.uid ||
                                                 photo.uploadedBy === userProfile?.uid);
                                             const isDeletingThis = deletingPhotoId === photo.id;
+                                            const thumbSrc =
+                                              photo.thumb || photo.imageData || photo.dataUrl || '';
                                             return (
                                               <div
                                                 key={photo.id}
@@ -1529,13 +1657,19 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                                   type="button"
                                                   onClick={() => setPreviewPhoto(photo)}
                                                   className="w-full h-full block cursor-pointer touch-manipulation"
-                                                  title="Phóng to xem ảnh gốc"
+                                                  title="Phóng to xem ảnh"
                                                 >
-                                                  <img
-                                                    src={photo.thumb || photo.dataUrl}
-                                                    alt={`${isBefore ? 'Trước' : 'Sau'} #${key}`}
-                                                    className="w-full h-full object-cover"
-                                                  />
+                                                  {thumbSrc ? (
+                                                    <img
+                                                      src={thumbSrc}
+                                                      alt={`${isBefore ? 'Trước' : 'Sau'} #${key}`}
+                                                      className="w-full h-full object-cover"
+                                                    />
+                                                  ) : (
+                                                    <span className="w-full h-full flex items-center justify-center p-1 text-[10px] font-semibold text-slate-600 text-center bg-slate-100">
+                                                      Ảnh lưu ở Drive
+                                                    </span>
+                                                  )}
                                                 </button>
                                                 {canDeleteThis && (
                                                   <button
@@ -1558,6 +1692,69 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                               </div>
                                             );
                                           })}
+
+                                          {slotTasks.map((task) => (
+                                            <div
+                                              key={task.id}
+                                              className={`relative aspect-square rounded-xl overflow-hidden border bg-slate-100 ${
+                                                task.status === 'error'
+                                                  ? 'border-rose-400 ring-1 ring-rose-300'
+                                                  : 'border-blue-300'
+                                              }`}
+                                            >
+                                              {task.processed?.thumbDataUrl ? (
+                                                <img
+                                                  src={task.processed.thumbDataUrl}
+                                                  alt="Đang xử lý ảnh"
+                                                  className="w-full h-full object-cover"
+                                                />
+                                              ) : (
+                                                <div className="w-full h-full flex items-center justify-center bg-slate-100 text-[10px] text-slate-400 px-1 text-center">
+                                                  {task.status === 'error' ? 'Ảnh lỗi' : 'Đang nén...'}
+                                                </div>
+                                              )}
+
+                                              {(task.status === 'compressing' ||
+                                                task.status === 'uploading') && (
+                                                <div className="absolute inset-0 bg-slate-900/55 flex flex-col items-center justify-center text-white px-1">
+                                                  <Loader2 className="w-4 h-4 animate-spin mb-0.5" />
+                                                  <span className="text-[10px] font-semibold">
+                                                    {isFirestoreStorage
+                                                      ? 'Đang xử lý...'
+                                                      : `${task.percent}%`}
+                                                  </span>
+                                                </div>
+                                              )}
+
+                                              {task.status === 'error' && (
+                                                <div className="absolute inset-0 bg-rose-950/70 flex flex-col items-center justify-center gap-1 p-1 text-center">
+                                                  <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                                                    Lỗi
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    disabled={hasBusyPhoto}
+                                                    onClick={() => handleRetryLocalPhotoTask(task.id)}
+                                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white text-rose-700 hover:bg-rose-50 text-[10px] font-bold shadow-xs disabled:opacity-50"
+                                                  >
+                                                    <RotateCcw className="w-2.5 h-2.5" />
+                                                    <span>Thử lại</span>
+                                                  </button>
+                                                </div>
+                                              )}
+
+                                              {task.status === 'error' && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleRemoveLocalPhotoTask(task.id)}
+                                                  className="absolute top-1 right-1 w-6 h-6 rounded-full bg-slate-900/80 text-white flex items-center justify-center hover:bg-rose-600"
+                                                  title="Xóa ảnh lỗi"
+                                                >
+                                                  <Trash2 className="w-3 h-3" />
+                                                </button>
+                                              )}
+                                            </div>
+                                          ))}
                                         </div>
                                       ) : (
                                         <div className="py-2 text-center text-[10px] text-slate-400">
@@ -1570,7 +1767,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                         <div className="grid grid-cols-2 gap-1.5 mt-auto">
                                           <button
                                             type="button"
-                                            disabled={Boolean(uploadingPhotoState)}
+                                            disabled={hasBusyPhoto}
                                             onClick={() => triggerItemCamera(key, phase)}
                                             className={`min-h-[44px] px-2 py-1.5 rounded-xl text-[11px] font-bold flex flex-col sm:flex-row items-center justify-center gap-1 active:scale-95 transition-all touch-manipulation cursor-pointer disabled:opacity-50 ${
                                               isBefore
@@ -1578,7 +1775,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                                 : 'bg-emerald-600 hover:bg-emerald-700 text-white'
                                             }`}
                                           >
-                                            {isUploadingThisSlot ? (
+                                            {isBusyThisSlot ? (
                                               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                                             ) : (
                                               <Camera className="w-3.5 h-3.5 shrink-0" />
@@ -1587,7 +1784,7 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
                                           </button>
                                           <button
                                             type="button"
-                                            disabled={Boolean(uploadingPhotoState)}
+                                            disabled={hasBusyPhoto}
                                             onClick={() => triggerItemLibrary(key, phase)}
                                             className="min-h-[44px] px-2 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-[11px] font-bold flex flex-col sm:flex-row items-center justify-center gap-1 active:scale-95 transition-all touch-manipulation cursor-pointer disabled:opacity-50"
                                           >
@@ -1672,14 +1869,24 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
       {/* 5. SUBMIT FOR APPROVAL FOOTER ACTION */}
       {showSubmitFooter && (
         <div className="p-4 bg-white border-t border-slate-200 space-y-2">
-          {!stats.allValid && (
+          {hasBusyPhoto && (
+            <p className="text-xs text-blue-700 text-center font-medium">
+              Đang xử lý ảnh checklist, vui lòng đợi hoàn tất trước khi gửi duyệt.
+            </p>
+          )}
+          {!hasBusyPhoto && hasErrorPhoto && (
+            <p className="text-xs text-rose-700 text-center font-medium">
+              Còn ảnh bị lỗi, vui lòng bấm &quot;Thử lại&quot; hoặc xóa ảnh lỗi trước khi gửi duyệt.
+            </p>
+          )}
+          {!hasBusyPhoto && !hasErrorPhoto && !stats.allValid && (
             <p className="text-xs text-slate-500 text-center">
-              Cần đánh giá đủ <strong>{stats.total}/{stats.total}</strong> mục và điền đủ thông tin cho mọi mục &quot;Không đạt&quot; trước khi gửi duyệt.
+              Cần đánh giá đủ <strong>{stats.total}/{stats.total}</strong> mục và điền đủ thông tin cho mọi mục &quot;Không đạt&quot; trước khi gửi nghiệm thu.
             </p>
           )}
           <button
             type="button"
-            disabled={!stats.allValid || isSubmittingApproval}
+            disabled={!stats.allValid || hasBusyPhoto || hasErrorPhoto || isSubmittingApproval}
             onClick={handleTriggerSubmit}
             className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-98 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-600/20 disabled:shadow-none transition-all touch-manipulation cursor-pointer disabled:cursor-not-allowed"
           >
@@ -1689,13 +1896,17 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
               <Send className="w-4 h-4" />
             )}
             <span>
-              {isSubmittingApproval ? 'Đang gửi duyệt...' : 'Gửi duyệt'}
+              {isSubmittingApproval
+                ? 'Đang gửi nghiệm thu...'
+                : hasBusyPhoto
+                ? 'Đang xử lý ảnh...'
+                : 'Gửi nghiệm thu'}
             </span>
           </button>
         </div>
       )}
 
-      {/* Fullscreen Photo Preview Modal (loads original Drive image on demand) */}
+      {/* Fullscreen Photo Preview Modal */}
       {previewPhoto && (
         <div
           className="fixed inset-0 z-70 bg-slate-950/92 flex flex-col items-center justify-center p-4 animate-in fade-in"
@@ -1744,28 +1955,37 @@ export const TemplateChecklistSection: React.FC<TemplateChecklistSectionProps> =
             className="relative flex flex-col items-center justify-center max-h-[82vh] max-w-full"
             onClick={(e) => e.stopPropagation()}
           >
-            <img
-              src={previewOriginalUrl || previewPhoto.thumb || previewPhoto.dataUrl}
-              alt="Checklist preview"
-              className="max-h-[78vh] max-w-full rounded-2xl object-contain shadow-2xl"
-            />
-            {previewLoading && (
-              <div className="mt-2.5 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-700 text-xs text-slate-200">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
+            {previewLoading ? (
+              <div className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-900/90 border border-slate-700 text-xs text-slate-200">
+                <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
                 <span>Đang tải ảnh gốc từ Google Drive...</span>
               </div>
+            ) : previewOriginalUrl || previewPhoto.thumb || previewPhoto.dataUrl ? (
+              <img
+                src={previewOriginalUrl || previewPhoto.thumb || previewPhoto.dataUrl}
+                alt="Checklist preview"
+                className="max-h-[76vh] max-w-full rounded-2xl object-contain shadow-2xl"
+              />
+            ) : (
+              <div className="p-6 rounded-2xl bg-slate-900 border border-slate-700 text-center space-y-2 max-w-sm">
+                <ImageIcon className="w-8 h-8 text-slate-400 mx-auto" />
+                <p className="text-xs font-medium text-slate-200">Ảnh lưu ở Drive</p>
+              </div>
             )}
-            {previewError && !previewLoading && (
-              <div className="mt-2.5 flex items-center gap-2 px-3 py-2 rounded-xl bg-rose-950/90 border border-rose-700 text-xs text-rose-200">
-                <span>{previewError}</span>
-                <button
-                  type="button"
-                  onClick={() => setPreviewReloadSeed((s) => s + 1)}
-                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 shrink-0"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Thử lại</span>
-                </button>
+
+            {previewDriveNotice && !previewLoading && (
+              <div className="mt-2.5 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-700 text-xs text-slate-200">
+                <span>Ảnh lưu ở Drive</span>
+                {!isFirestoreStorage && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewReloadSeed((s) => s + 1)}
+                    className="px-2 py-0.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Thử lại</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

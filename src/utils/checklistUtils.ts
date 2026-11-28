@@ -11,6 +11,8 @@ import {
   getPlanType,
   getWorkOrderAssigneeDisplay,
   isWorkOrderCompleted,
+  getWorkOrderStatusLabel,
+  canUserApproveWorkOrder,
 } from '../types';
 import {
   addDaysYmd,
@@ -362,7 +364,7 @@ export function saveOfflineChecklistDraft(
 // ============================================================================
 // TRẠNG THÁI CHU KỲ GẦN NHẤT CHO THẺ KẾ HOẠCH
 // ============================================================================
-export type PlanCycleDisplayStatus = 'Chưa làm' | 'Đang làm' | 'Chờ duyệt' | 'Đã duyệt';
+export type PlanCycleDisplayStatus = 'Chưa làm' | 'Đang làm' | 'Chờ nghiệm thu' | 'Đã nghiệm thu';
 
 export interface PlanCycleStatusInfo {
   label: PlanCycleDisplayStatus;
@@ -390,7 +392,7 @@ export function getLatestPlanCycleStatus(
 
   if (isWorkOrderCompleted(latest)) {
     return {
-      label: 'Đã duyệt',
+      label: 'Đã nghiệm thu',
       badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       workOrderCode: latest.code,
       hasKC: stats.hasKC,
@@ -399,7 +401,7 @@ export function getLatestPlanCycleStatus(
 
   if (latest.status === 'Chờ duyệt') {
     return {
-      label: 'Chờ duyệt',
+      label: getWorkOrderStatusLabel('Chờ duyệt') as PlanCycleDisplayStatus,
       badgeClass: 'bg-orange-50 text-orange-700 border-orange-200',
       workOrderCode: latest.code,
       hasKC: stats.hasKC,
@@ -458,6 +460,187 @@ export function isPeriodicMaintenanceOrder(wo?: WorkOrder | null): boolean {
   const hasPeriodicPlanType =
     wo.planType === 'maintenance' || wo.planType === 'safety';
   return hasSnapshot || hasPeriodicPlanType;
+}
+
+/**
+ * Đếm số công việc chuẩn (KHÔNG tính phiếu bảo dưỡng & an toàn định kỳ;
+ * việc con tạo từ hạng mục không đạt <mã>_item<n> vẫn được tính).
+ * Dùng chung giữa số badge trên menu "Quản lý công việc" và dòng "x việc" cạnh tiêu đề trang.
+ */
+export function countStandardWorkOrders(workOrders: WorkOrder[]): number {
+  return workOrders.filter((wo) => !isPeriodicMaintenanceOrder(wo)).length;
+}
+
+/**
+ * Việc đang trong quá trình xử lý trên góc nhìn Cửa hàng trưởng (requester):
+ * gồm 'Mới', 'Đang xử lý', 'Chờ vật tư', 'Cửa hàng tự xử lý' (và tên cũ 'Cửa hàng đang tự xử lý').
+ */
+export function isRequesterInProgressOrder(wo?: WorkOrder | null): boolean {
+  if (!wo) return false;
+  const st = wo.status as string;
+  return (
+    st === 'Mới' ||
+    st === 'Đang xử lý' ||
+    st === 'Chờ vật tư' ||
+    st === 'Cửa hàng tự xử lý' ||
+    st === 'Cửa hàng đang tự xử lý'
+  );
+}
+
+/**
+ * Kiểm tra việc đã hoàn thành ('Hoàn thành'/'Đã đóng' hoặc 'Cửa hàng đã xử lý')
+ * có ngày hoàn thành nằm trong tháng monthYm (YYYY-MM) theo múi giờ Asia/Ho_Chi_Minh.
+ */
+export function isOrderCompletedInMonthHcm(
+  wo?: WorkOrder | null,
+  monthYm: string = getTodayHoChiMinh().slice(0, 7)
+): boolean {
+  if (!wo) return false;
+  const isStoreDone = wo.status === 'Cửa hàng đã xử lý';
+  if (!isWorkOrderCompleted(wo) && !isStoreDone) return false;
+  const completedRaw = isStoreDone
+    ? wo.selfHandledAt || wo.completedAt || wo.updatedAt
+    : wo.completedAt || wo.approvedAt || wo.updatedAt;
+  const completedYmd = toHoChiMinhYmd(completedRaw);
+  return Boolean(completedYmd && completedYmd.slice(0, 7) === monthYm);
+}
+
+/**
+ * Việc thuộc nhóm "Đã xong" trên góc nhìn Cửa hàng trưởng (requester):
+ * gồm 'Hoàn thành' (và trạng thái cũ 'Đã đóng'), 'Cửa hàng đã xử lý',
+ * 'Cửa hàng từ chối' (và 'Bị từ chối'), 'Đã hủy'.
+ */
+export function isRequesterDoneOrder(wo?: WorkOrder | null): boolean {
+  if (!wo) return false;
+  const st = wo.status as string;
+  return (
+    isWorkOrderCompleted(wo) ||
+    st === 'Cửa hàng đã xử lý' ||
+    st === 'Cửa hàng từ chối' ||
+    st === 'Bị từ chối' ||
+    st === 'Đã hủy'
+  );
+}
+
+export type RequesterWorkOrderTabKey =
+  | 'pending_cht'
+  | 'in_progress'
+  | 'my_approval'
+  | 'done';
+
+export interface RequesterWorkOrderSummary {
+  /** Toàn bộ việc sửa chữa thuộc cơ sở được gán (loại trừ phiếu bảo dưỡng/an toàn định kỳ) */
+  scopedOrders: WorkOrder[];
+  /** 4 nhóm việc đôi một rời nhau cho 4 tab trên trang Công việc */
+  tabs: Record<RequesterWorkOrderTabKey, WorkOrder[]>;
+  /** Số đếm của từng tab */
+  counts: Record<RequesterWorkOrderTabKey, number>;
+  /** Tổng số việc thuộc 4 tab = pending_cht + in_progress + my_approval + done */
+  totalInTabs: number;
+  /** Số việc cần CHT xử lý = (Chờ tôi xác nhận) + (Chờ nghiệm thu) -> hiển thị trên thanh menu */
+  actionNeededCount: number;
+  /** Việc quá hạn trong phạm vi cơ sở của requester (dùng cho ô "Trễ hạn" trên Tổng quan) */
+  overdueOrders: WorkOrder[];
+  /** Việc đã hoàn thành trong tháng hiện tại theo giờ HCM (dùng cho ô "Đã hoàn thành tháng này") */
+  completedThisMonthOrders: WorkOrder[];
+  /** Có ít nhất 1 việc "Chờ tôi xác nhận" đã chờ quá 24 giờ */
+  hasPendingChtOver24h: boolean;
+}
+
+/**
+ * HÀM ĐẾM & PHÂN NHÓM DÙNG CHUNG DUY NHẤT CHO VAI TRÒ REQUESTER (CỬA HÀNG TRƯỞNG):
+ * Dùng thống nhất cho 4 tab trang Công việc, số "x việc" cạnh tiêu đề, badge trên thanh menu,
+ * và các ô thống kê trên trang Tổng quan.
+ * - KHÔNG tính phiếu bảo dưỡng & an toàn định kỳ (checklistSnapshot / planType 'maintenance'|'safety').
+ * - Việc con tạo từ hạng mục không đạt (<mã>_item<n>) vẫn được tính như việc sửa chữa thường.
+ * - Chỉ tính việc thuộc các cơ sở được gán (userLocationIds).
+ */
+export function getRequesterWorkOrderSummary(params: {
+  workOrders: WorkOrder[];
+  userProfile: UserProfile | null;
+  userLocationIds: string[];
+  todayHcm?: string;
+  nowMs?: number;
+}): RequesterWorkOrderSummary {
+  const {
+    workOrders,
+    userProfile,
+    userLocationIds,
+    todayHcm = getTodayHoChiMinh(),
+    nowMs = Date.now(),
+  } = params;
+
+  const locSet = new Set(userLocationIds || []);
+  const scopedOrders =
+    locSet.size === 0
+      ? []
+      : workOrders.filter(
+          (w) =>
+            !isPeriodicMaintenanceOrder(w) &&
+            Boolean(
+              (w.locationId && locSet.has(w.locationId)) ||
+                (w.requestingStoreId && locSet.has(w.requestingStoreId))
+            )
+        );
+
+  const pendingCht: WorkOrder[] = [];
+  const inProgress: WorkOrder[] = [];
+  const myApproval: WorkOrder[] = [];
+  const done: WorkOrder[] = [];
+  const overdueOrders: WorkOrder[] = [];
+  const completedThisMonthOrders: WorkOrder[] = [];
+
+  const currentMonthHcm = todayHcm.slice(0, 7);
+  const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+  let hasPendingChtOver24h = false;
+
+  for (const w of scopedOrders) {
+    if (w.status === 'Chờ CHT xác nhận') {
+      pendingCht.push(w);
+      if (!hasPendingChtOver24h) {
+        const createdMs = new Date(w.createdAt || 0).getTime();
+        if (!Number.isNaN(createdMs) && createdMs > 0 && nowMs - createdMs > TWENTY_FOUR_HOURS_MS) {
+          hasPendingChtOver24h = true;
+        }
+      }
+    } else if (isRequesterInProgressOrder(w)) {
+      inProgress.push(w);
+    } else if (w.status === 'Chờ duyệt' && canUserApproveWorkOrder(w, userProfile)) {
+      myApproval.push(w);
+    } else if (isRequesterDoneOrder(w)) {
+      done.push(w);
+    }
+
+    if (isWorkOrderOverdue(w, todayHcm)) {
+      overdueOrders.push(w);
+    }
+    if (isOrderCompletedInMonthHcm(w, currentMonthHcm)) {
+      completedThisMonthOrders.push(w);
+    }
+  }
+
+  const counts: Record<RequesterWorkOrderTabKey, number> = {
+    pending_cht: pendingCht.length,
+    in_progress: inProgress.length,
+    my_approval: myApproval.length,
+    done: done.length,
+  };
+
+  return {
+    scopedOrders,
+    tabs: {
+      pending_cht: pendingCht,
+      in_progress: inProgress,
+      my_approval: myApproval,
+      done,
+    },
+    counts,
+    totalInTabs: counts.pending_cht + counts.in_progress + counts.my_approval + counts.done,
+    actionNeededCount: counts.pending_cht + counts.my_approval,
+    overdueOrders,
+    completedThisMonthOrders,
+    hasPendingChtOver24h,
+  };
 }
 
 export function getPeriodicOrderType(wo?: WorkOrder | null): MaintenancePlanType {
@@ -522,9 +705,9 @@ export type PeriodicDisplayStatus =
   | 'Chưa tạo phiếu'
   | 'Chưa làm'
   | 'Đang làm'
-  | 'Chờ duyệt'
+  | 'Chờ nghiệm thu'
   | 'Cần làm lại'
-  | 'Đã duyệt'
+  | 'Đã nghiệm thu'
   | 'Quá hạn';
 
 export interface PeriodicOrderStatusMeta {
@@ -552,11 +735,11 @@ export function getPeriodicOrderDisplayStatus(
   let dotClass: string;
 
   if (isWorkOrderCompleted(wo)) {
-    status = 'Đã duyệt';
+    status = 'Đã nghiệm thu';
     badgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
     dotClass = 'bg-emerald-500';
   } else if (wo.status === 'Chờ duyệt') {
-    status = 'Chờ duyệt';
+    status = getWorkOrderStatusLabel('Chờ duyệt') as PeriodicDisplayStatus;
     badgeClass = 'bg-orange-50 text-orange-700 border-orange-200';
     dotClass = 'bg-orange-500';
   } else if (isWorkOrderOverdue(wo, todayHcm)) {

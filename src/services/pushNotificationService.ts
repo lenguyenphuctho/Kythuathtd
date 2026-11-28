@@ -142,7 +142,12 @@ export async function getPushSubscriptionStatus(user?: { uid: string }): Promise
 /**
  * Subscribe the current device to Web Push and save to Firestore
  */
-export async function subscribeDeviceToPush(user: { uid: string; email?: string | null; role?: string }): Promise<{ success: boolean; error?: string; docId?: string }> {
+export async function subscribeDeviceToPush(user: {
+  uid: string;
+  email?: string | null;
+  role?: string;
+  locationIds?: string[];
+}): Promise<{ success: boolean; error?: string; docId?: string }> {
   try {
     if (!isPushSupported()) {
       if (isIOS() && !isStandalone()) {
@@ -195,7 +200,7 @@ export async function subscribeDeviceToPush(user: { uid: string; email?: string 
     const docId = getSubscriptionDocId(effectiveUid, subscription.endpoint);
 
     try {
-      await setDoc(doc(db, 'pushSubscriptions', docId), {
+      const subPayload: Record<string, any> = {
         id: docId,
         uid: effectiveUid,
         email: effectiveEmail,
@@ -206,7 +211,11 @@ export async function subscribeDeviceToPush(user: { uid: string; email?: string 
         platform: navigator.platform || '',
         updatedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
-      }, { merge: true });
+      };
+      if (Array.isArray(user.locationIds)) {
+        subPayload.locationIds = user.locationIds;
+      }
+      await setDoc(doc(db, 'pushSubscriptions', docId), subPayload, { merge: true });
     } catch (writeErr: any) {
       console.error('[Push] Firestore setDoc failed:', writeErr);
       if (writeErr?.code === 'permission-denied' || String(writeErr).includes('permission-denied')) {
@@ -271,6 +280,32 @@ export async function unsubscribeDeviceFromPush(user: { uid: string }): Promise<
 }
 
 /**
+ * Non-blocking metadata sync (role / locationIds) for an existing device push subscription
+ */
+export async function syncPushSubscriptionMetadata(
+  uid: string,
+  meta: { role?: string; locationIds?: string[] }
+): Promise<void> {
+  try {
+    if (!uid || !isPushSupported()) return;
+    const reg = await navigator.serviceWorker.ready;
+    const subscription = await reg.pushManager.getSubscription();
+    if (!subscription) return;
+    const docId = getSubscriptionDocId(uid, subscription.endpoint);
+    const snap = await getDoc(doc(db, 'pushSubscriptions', docId));
+    if (!snap.exists()) return;
+    const updatePayload: Record<string, any> = {
+      updatedAt: new Date().toISOString(),
+    };
+    if (meta.role) updatePayload.role = meta.role;
+    if (Array.isArray(meta.locationIds)) updatePayload.locationIds = meta.locationIds;
+    await setDoc(doc(db, 'pushSubscriptions', docId), updatePayload, { merge: true });
+  } catch (err) {
+    console.warn('[Push] Non-fatal subscription metadata sync note:', err);
+  }
+}
+
+/**
  * Send a test push notification to this user's registered devices
  */
 export async function sendTestPushNotification(currentEndpoint?: string): Promise<{ success: boolean; message?: string }> {
@@ -324,7 +359,15 @@ export type PushEventType =
   | 'approved'
   | 'photo_added'
   | 'material_added'
-  | 'order_updated';
+  | 'order_updated'
+  | 'store_staff_pending'
+  | 'store_staff_urgent'
+  | 'machine_issue_reported'
+  | 'toolkit_report_created'
+  | 'toolkit_report_handled'
+  | 'toolkit_check_opened'
+  | 'toolkit_check_submitted'
+  | 'toolkit_check_rework';
 
 /**
  * Dispatch a push event after a Firestore mutation succeeds.
@@ -384,3 +427,126 @@ export function triggerPushNotification(
     }
   })();
 }
+
+/**
+ * Gửi thông báo đẩy tới Admin khi kỹ thuật viên trả máy dùng chung với tình trạng Hỏng hoặc Mất.
+ */
+export function triggerMachineIssuePushNotification(params: {
+  machineId: string;
+  machineName: string;
+  assetCode?: string;
+  conditionAfter: 'Hỏng' | 'Mất';
+  noteAfter?: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('machine_issue_reported', params.machineId, {
+    actorName: params.actorName,
+    machineName: params.machineName,
+    assetCode: params.assetCode || '',
+    conditionAfter: params.conditionAfter,
+    noteAfter: params.noteAfter || '',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Admin khi kỹ thuật viên gửi báo cáo bộ đồ nghề cá nhân.
+ */
+export function triggerToolKitReportCreatedPush(params: {
+  reportId: string;
+  kitId: string;
+  itemNo: number;
+  itemName: string;
+  kind: 'hỏng' | 'mất' | 'đã mua bổ sung';
+  note?: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('toolkit_report_created', params.reportId, {
+    actorName: params.actorName,
+    kitId: params.kitId,
+    itemNo: params.itemNo,
+    itemName: params.itemName,
+    kind: params.kind,
+    note: params.note || '',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Kỹ thuật viên khi Admin xử lý hoặc từ chối báo cáo đồ nghề.
+ */
+export function triggerToolKitReportHandledPush(params: {
+  reportId: string;
+  kitId: string;
+  technicianId: string;
+  itemNo: number;
+  itemName: string;
+  kind: 'hỏng' | 'mất' | 'đã mua bổ sung';
+  decision: 'Đã xử lý' | 'Từ chối';
+  adminNote?: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('toolkit_report_handled', params.reportId, {
+    actorName: params.actorName,
+    kitId: params.kitId,
+    technicianId: params.technicianId,
+    itemNo: params.itemNo,
+    itemName: params.itemName,
+    kind: params.kind,
+    decision: params.decision,
+    adminNote: params.adminNote || '',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới các kỹ thuật viên được tạo phiếu kiểm kê mới khi Admin mở đợt kiểm kê.
+ */
+export function triggerToolKitCheckOpenedPush(params: {
+  periodId: string;
+  periodLabel: string;
+  windowEnd: string;
+  recipientUids: string[];
+  actorName?: string;
+}): void {
+  if (!params.recipientUids || params.recipientUids.length === 0) return;
+  triggerPushNotification('toolkit_check_opened', params.periodId, {
+    actorName: params.actorName,
+    periodId: params.periodId,
+    periodLabel: params.periodLabel,
+    windowEnd: params.windowEnd,
+    recipientUids: params.recipientUids,
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Admin khi kỹ thuật viên nộp phiếu kiểm kê.
+ */
+export function triggerToolKitCheckSubmittedPush(params: {
+  checkId: string;
+  periodLabel: string;
+  technicianName: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('toolkit_check_submitted', params.checkId, {
+    actorName: params.actorName,
+    periodLabel: params.periodLabel,
+    technicianName: params.technicianName,
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Kỹ thuật viên khi Admin yêu cầu làm lại phiếu kiểm kê.
+ */
+export function triggerToolKitCheckReworkPush(params: {
+  checkId: string;
+  periodLabel: string;
+  technicianId: string;
+  adminNote: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('toolkit_check_rework', params.checkId, {
+    actorName: params.actorName,
+    periodLabel: params.periodLabel,
+    technicianId: params.technicianId,
+    adminNote: params.adminNote,
+  });
+}
+

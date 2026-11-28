@@ -334,7 +334,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                               {daysDiff === 0 ? 'Hạn hôm nay' : `Hạn trong ${daysDiff} ngày`}
                             </span>
                           )}
-                          {!isOverdue && !isWithin7Days && (
+                          {!isOverdue && !isWithin7Days && wo.dueDate && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                               Còn {daysDiff} ngày
                             </span>
@@ -388,7 +388,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                     <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 text-xs">
                       <div className="flex items-center gap-1 text-slate-500 text-[11px]">
                         <Clock className="w-3 h-3" />
-                        <span>Hạn chót: {formatDateOnly(wo.dueDate)}</span>
+                        <span>Hạn chót: {wo.dueDate ? formatDateOnly(wo.dueDate) : 'Chưa đặt hạn'}</span>
                       </div>
 
                       <div className="flex items-center gap-1 text-indigo-600 font-black">

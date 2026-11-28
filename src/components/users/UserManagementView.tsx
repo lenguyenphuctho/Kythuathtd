@@ -22,12 +22,13 @@ import {
   ThumbsUp,
   ThumbsDown,
   MapPin,
+  Store,
 } from 'lucide-react';
 import { UserProfile, UserRole, AllowedUser, ROOT_ADMIN_EMAIL, AccessRequest, LocationItem } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 import { RoleBadge } from '../common/Badge';
 import { formatDate, formatDateTime, formatRelativeTime } from '../../utils/formatters';
-import { doc, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, deleteField } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../services/firebase';
 
 interface UserManagementViewProps {
@@ -60,6 +61,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [newName, setNewName] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('technician');
   const [newLocationIds, setNewLocationIds] = useState<string[]>([]);
+  const [newStaffLocationId, setNewStaffLocationId] = useState<string>('');
   const [addError, setAddError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -68,11 +70,24 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [approveLocationIds, setApproveLocationIds] = useState<string[]>([]);
   const [isApproveModalOpen, setIsApproveModalOpen] = useState(false);
 
-  // Edit locations modal for existing Requester
+  // Approval modal for Store Staff (mandatory SINGLE location selection -> staffLocationId)
+  const [approveStaffTarget, setApproveStaffTarget] = useState<AccessRequest | null>(null);
+  const [approveStaffLocationId, setApproveStaffLocationId] = useState<string>('');
+  const [isApproveStaffModalOpen, setIsApproveStaffModalOpen] = useState(false);
+
+  // Edit locations modal for existing Requester (also used when switching role to requester)
   const [editLocationTarget, setEditLocationTarget] = useState<AllowedUser | null>(null);
   const [editLocationIds, setEditLocationIds] = useState<string[]>([]);
   const [isEditLocationModalOpen, setIsEditLocationModalOpen] = useState(false);
+  const [editLocationSwitchesToRequester, setEditLocationSwitchesToRequester] = useState(false);
   const [isSavingLocations, setIsSavingLocations] = useState(false);
+
+  // Edit SINGLE staffLocationId modal for existing/new storeStaff
+  const [editStaffLocationTarget, setEditStaffLocationTarget] = useState<AllowedUser | null>(null);
+  const [editStaffLocationId, setEditStaffLocationId] = useState<string>('');
+  const [isEditStaffLocationModalOpen, setIsEditStaffLocationModalOpen] = useState(false);
+  const [editStaffSwitchesToStoreStaff, setEditStaffSwitchesToStoreStaff] = useState(false);
+  const [isSavingStaffLocation, setIsSavingStaffLocation] = useState(false);
 
   // Migration running state
   const [isMigrating, setIsMigrating] = useState(false);
@@ -101,12 +116,37 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
         for (const targetUser of matchingUsers) {
           const currentDisabled = Boolean(targetUser.disabled);
-          if (targetUser.role !== expectedRole || currentDisabled !== expectedDisabled) {
+          const needsRoleOrDisabledSync =
+            targetUser.role !== expectedRole || currentDisabled !== expectedDisabled;
+          const expectedLocIds =
+            expectedRole === 'requester' && Array.isArray(allowed.locationIds)
+              ? allowed.locationIds
+              : null;
+          const needsLocIdsSync =
+            expectedLocIds !== null &&
+            JSON.stringify(Array.isArray(targetUser.locationIds) ? targetUser.locationIds : []) !==
+              JSON.stringify(expectedLocIds);
+          const expectedStaffLoc =
+            expectedRole === 'storeStaff' && typeof allowed.staffLocationId === 'string'
+              ? allowed.staffLocationId
+              : null;
+          const needsStaffLocSync =
+            expectedStaffLoc !== null && targetUser.staffLocationId !== expectedStaffLoc;
+
+          if (needsRoleOrDisabledSync || needsLocIdsSync || needsStaffLocSync) {
             try {
-              await updateDoc(doc(db, 'users', targetUser.uid), {
+              const userPatch: Record<string, any> = {
                 role: expectedRole,
                 disabled: expectedDisabled,
-              });
+              };
+              if (expectedLocIds !== null) {
+                userPatch.locationIds = expectedLocIds;
+              }
+              if (expectedStaffLoc !== null) {
+                userPatch.staffLocationId = expectedStaffLoc;
+                userPatch.locationIds = deleteField();
+              }
+              await updateDoc(doc(db, 'users', targetUser.uid), userPatch);
               syncedCount++;
             } catch (err) {
               console.warn(`Không thể đồng bộ hồ sơ users cho ${allowedEmail} (${targetUser.uid}):`, err);
@@ -140,6 +180,12 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setIsApproveModalOpen(true);
   };
 
+  const handleOpenApproveStoreStaffModal = (request: AccessRequest) => {
+    setApproveStaffTarget(request);
+    setApproveStaffLocationId(locations.length > 0 ? locations[0].id : '');
+    setIsApproveStaffModalOpen(true);
+  };
+
   const handleConfirmApproveRequester = async () => {
     if (!approveRequesterTarget) return;
     if (approveLocationIds.length === 0) {
@@ -149,7 +195,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     const targetEmail = approveRequesterTarget.email.toLowerCase().trim();
     try {
       setIsUpdating(targetEmail);
-      // 1. Create/update in allowedUsers with locationIds
+      // 1. Create/update in allowedUsers with locationIds (and no staffLocationId)
       await setDoc(doc(db, 'allowedUsers', targetEmail), {
         email: targetEmail,
         name: approveRequesterTarget.name || targetEmail.split('@')[0],
@@ -175,6 +221,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         await updateDoc(doc(db, 'users', targetUser.uid), {
           role: 'requester',
           disabled: false,
+          locationIds: approveLocationIds,
+          staffLocationId: deleteField(),
         }).catch((syncErr) => {
           console.warn(`Lỗi đồng bộ users cho ${targetEmail}:`, syncErr);
         });
@@ -183,6 +231,60 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       onSuccessToast(`Đã duyệt cấp quyền Người yêu cầu (${approveLocationIds.length} vị trí) cho ${targetEmail}`);
       setIsApproveModalOpen(false);
       setApproveRequesterTarget(null);
+    } catch (err) {
+      console.error(err);
+      onError(`Lỗi khi duyệt yêu cầu: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsUpdating(null);
+    }
+  };
+
+  const handleConfirmApproveStoreStaff = async () => {
+    if (!approveStaffTarget) return;
+    if (!approveStaffLocationId) {
+      onError('Vui lòng chọn đúng một cơ sở cho Nhân viên cửa hàng');
+      return;
+    }
+    const targetEmail = approveStaffTarget.email.toLowerCase().trim();
+    const storeName = locations.find((l) => l.id === approveStaffLocationId)?.name || approveStaffLocationId;
+    try {
+      setIsUpdating(targetEmail);
+      // 1. Create/update in allowedUsers with staffLocationId ONLY (KHÔNG dùng locationIds)
+      await setDoc(doc(db, 'allowedUsers', targetEmail), {
+        email: targetEmail,
+        name: approveStaffTarget.name || targetEmail.split('@')[0],
+        role: 'storeStaff',
+        staffLocationId: approveStaffLocationId,
+        active: true,
+        addedBy: currentAdmin?.email || 'admin',
+        addedAt: new Date().toISOString(),
+        lastLoginAt: null,
+      });
+
+      // 2. Update accessRequests
+      await updateDoc(doc(db, 'accessRequests', targetEmail), {
+        status: 'approved',
+        assignedRole: 'storeStaff',
+        reviewedBy: currentAdmin?.email || 'admin',
+        reviewedAt: new Date().toISOString(),
+      });
+
+      // 3. Update user profile if exists
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
+      for (const targetUser of matchingUsers) {
+        await updateDoc(doc(db, 'users', targetUser.uid), {
+          role: 'storeStaff',
+          disabled: false,
+          staffLocationId: approveStaffLocationId,
+          locationIds: deleteField(),
+        }).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ users cho ${targetEmail}:`, syncErr);
+        });
+      }
+
+      onSuccessToast(`Đã duyệt cấp quyền Nhân viên cửa hàng (${storeName}) cho ${targetEmail}`);
+      setIsApproveStaffModalOpen(false);
+      setApproveStaffTarget(null);
     } catch (err) {
       console.error(err);
       onError(`Lỗi khi duyệt yêu cầu: ${err instanceof Error ? err.message : String(err)}`);
@@ -200,12 +302,35 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     const email = editLocationTarget.email.toLowerCase().trim();
     try {
       setIsSavingLocations(true);
-      await updateDoc(doc(db, 'allowedUsers', email), {
+      const allowPatch: Record<string, any> = {
         locationIds: editLocationIds,
-      });
-      onSuccessToast(`Đã cập nhật ${editLocationIds.length} vị trí quản lý cho ${email}`);
+      };
+      if (editLocationSwitchesToRequester) {
+        allowPatch.role = 'requester';
+        allowPatch.staffLocationId = deleteField();
+      }
+      await updateDoc(doc(db, 'allowedUsers', email), allowPatch);
+
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === email);
+      for (const targetUser of matchingUsers) {
+        const userPatch: Record<string, any> = { locationIds: editLocationIds };
+        if (editLocationSwitchesToRequester) {
+          userPatch.role = 'requester';
+          userPatch.staffLocationId = deleteField();
+        }
+        await updateDoc(doc(db, 'users', targetUser.uid), userPatch).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ locationIds trong users cho ${email}:`, syncErr);
+        });
+      }
+
+      onSuccessToast(
+        editLocationSwitchesToRequester
+          ? `Đã đổi vai trò sang Người yêu cầu (${editLocationIds.length} vị trí) cho ${email}`
+          : `Đã cập nhật ${editLocationIds.length} vị trí quản lý cho ${email}`
+      );
       setIsEditLocationModalOpen(false);
       setEditLocationTarget(null);
+      setEditLocationSwitchesToRequester(false);
     } catch (err) {
       console.error(err);
       onError(`Lỗi khi cập nhật vị trí: ${err instanceof Error ? err.message : String(err)}`);
@@ -214,9 +339,62 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
   };
 
+  const handleSaveStaffLocation = async () => {
+    if (!editStaffLocationTarget) return;
+    if (!editStaffLocationId) {
+      onError('Vui lòng chọn đúng một cơ sở cho Nhân viên cửa hàng');
+      return;
+    }
+    const email = editStaffLocationTarget.email.toLowerCase().trim();
+    const storeName = locations.find((l) => l.id === editStaffLocationId)?.name || editStaffLocationId;
+    try {
+      setIsSavingStaffLocation(true);
+      const allowPatch: Record<string, any> = {
+        staffLocationId: editStaffLocationId,
+        locationIds: deleteField(),
+      };
+      if (editStaffSwitchesToStoreStaff) {
+        allowPatch.role = 'storeStaff';
+      }
+      await updateDoc(doc(db, 'allowedUsers', email), allowPatch);
+
+      const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === email);
+      for (const targetUser of matchingUsers) {
+        const userPatch: Record<string, any> = {
+          staffLocationId: editStaffLocationId,
+          locationIds: deleteField(),
+        };
+        if (editStaffSwitchesToStoreStaff) {
+          userPatch.role = 'storeStaff';
+        }
+        await updateDoc(doc(db, 'users', targetUser.uid), userPatch).catch((syncErr) => {
+          console.warn(`Lỗi đồng bộ staffLocationId trong users cho ${email}:`, syncErr);
+        });
+      }
+
+      onSuccessToast(
+        editStaffSwitchesToStoreStaff
+          ? `Đã đổi vai trò sang Nhân viên cửa hàng (${storeName}) cho ${email}`
+          : `Đã cập nhật cơ sở "${storeName}" cho ${email}`
+      );
+      setIsEditStaffLocationModalOpen(false);
+      setEditStaffLocationTarget(null);
+      setEditStaffSwitchesToStoreStaff(false);
+    } catch (err) {
+      console.error(err);
+      onError(`Lỗi khi cập nhật cơ sở: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsSavingStaffLocation(false);
+    }
+  };
+
   const handleApproveRequest = async (request: AccessRequest, assignedRole: UserRole) => {
     if (assignedRole === 'requester') {
       handleOpenApproveRequesterModal(request);
+      return;
+    }
+    if (assignedRole === 'storeStaff') {
+      handleOpenApproveStoreStaffModal(request);
       return;
     }
     const targetEmail = request.email.toLowerCase().trim();
@@ -247,6 +425,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         await updateDoc(doc(db, 'users', targetUser.uid), {
           role: assignedRole,
           disabled: false,
+          staffLocationId: deleteField(),
         }).catch((syncErr) => {
           console.warn(`Lỗi đồng bộ users cho ${targetEmail}:`, syncErr);
         });
@@ -336,19 +515,70 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       return;
     }
 
+    const allowedEntry = allowedUsers.find((a) => a.email.toLowerCase().trim() === targetEmail);
+
+    // Chuyển sang storeStaff: bắt buộc chọn ĐÚNG MỘT cơ sở -> lưu staffLocationId, xóa locationIds
+    if (newRole === 'storeStaff') {
+      if (locations.length === 0) {
+        onError('Chưa có cơ sở nào trong danh mục vị trí để gán cho Nhân viên cửa hàng.');
+        return;
+      }
+      const targetUserObj: AllowedUser = allowedEntry || {
+        email: targetEmail,
+        name: targetEmail.split('@')[0],
+        role: 'storeStaff',
+        active: true,
+        addedBy: currentAdmin?.email || 'admin',
+        addedAt: new Date().toISOString(),
+        lastLoginAt: null,
+      };
+      setEditStaffLocationTarget(targetUserObj);
+      setEditStaffLocationId(targetUserObj.staffLocationId || locations[0].id);
+      setEditStaffSwitchesToStoreStaff(true);
+      setIsEditStaffLocationModalOpen(true);
+      return;
+    }
+
+    // Chuyển sang requester mà chưa có locationIds: mở modal chọn vị trí
+    if (newRole === 'requester' && (!allowedEntry?.locationIds || allowedEntry.locationIds.length === 0)) {
+      if (locations.length > 0) {
+        const targetUserObj: AllowedUser = allowedEntry || {
+          email: targetEmail,
+          name: targetEmail.split('@')[0],
+          role: 'requester',
+          active: true,
+          addedBy: currentAdmin?.email || 'admin',
+          addedAt: new Date().toISOString(),
+          lastLoginAt: null,
+        };
+        setEditLocationTarget(targetUserObj);
+        setEditLocationIds([locations[0].id]);
+        setEditLocationSwitchesToRequester(true);
+        setIsEditLocationModalOpen(true);
+        return;
+      }
+    }
+
     try {
       setIsUpdating(email);
-      await updateDoc(doc(db, 'allowedUsers', targetEmail), {
+      const allowUpdates: Record<string, any> = {
         role: newRole,
-      });
+        staffLocationId: deleteField(),
+      };
+      await updateDoc(doc(db, 'allowedUsers', targetEmail), allowUpdates);
 
       // Đồng bộ trường role (và disabled theo active) trong collection users nếu đã có tài liệu
-      const allowedEntry = allowedUsers.find((a) => a.email.toLowerCase().trim() === targetEmail);
       const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === targetEmail);
       for (const targetUser of matchingUsers) {
-        const userUpdates: Record<string, any> = { role: newRole };
+        const userUpdates: Record<string, any> = {
+          role: newRole,
+          staffLocationId: deleteField(),
+        };
         if (allowedEntry !== undefined) {
           userUpdates.disabled = allowedEntry.active === false;
+          if (newRole === 'requester' && Array.isArray(allowedEntry.locationIds)) {
+            userUpdates.locationIds = allowedEntry.locationIds;
+          }
         }
         await updateDoc(doc(db, 'users', targetUser.uid), userUpdates).catch((syncErr) => {
           console.warn(`Lỗi đồng bộ role trong users cho ${targetEmail}:`, syncErr);
@@ -434,6 +664,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       return;
     }
 
+    if (newRole === 'storeStaff' && !newStaffLocationId) {
+      setAddError('Vui lòng chọn đúng một cơ sở cho Nhân viên cửa hàng.');
+      return;
+    }
+
     try {
       setIsSubmitting(true);
       const docPayload: Record<string, any> = {
@@ -447,16 +682,29 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       };
       if (newRole === 'requester') {
         docPayload.locationIds = newLocationIds;
+      } else if (newRole === 'storeStaff') {
+        // Chỉ lưu staffLocationId, KHÔNG dùng locationIds cho storeStaff
+        docPayload.staffLocationId = newStaffLocationId;
       }
       await setDoc(doc(db, 'allowedUsers', emailTrimmed), docPayload);
 
       // If user profile already exists in users, update role and enable it
       const matchingUsers = users.filter((u) => u.email.toLowerCase().trim() === emailTrimmed);
       for (const targetUser of matchingUsers) {
-        await updateDoc(doc(db, 'users', targetUser.uid), {
+        const userPatch: Record<string, any> = {
           role: newRole,
           disabled: false,
-        }).catch((syncErr) => {
+        };
+        if (newRole === 'requester') {
+          userPatch.locationIds = newLocationIds;
+          userPatch.staffLocationId = deleteField();
+        } else if (newRole === 'storeStaff') {
+          userPatch.staffLocationId = newStaffLocationId;
+          userPatch.locationIds = deleteField();
+        } else {
+          userPatch.staffLocationId = deleteField();
+        }
+        await updateDoc(doc(db, 'users', targetUser.uid), userPatch).catch((syncErr) => {
           console.warn(`Lỗi đồng bộ users cho ${emailTrimmed}:`, syncErr);
         });
       }
@@ -467,6 +715,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       setNewName('');
       setNewRole('technician');
       setNewLocationIds([]);
+      setNewStaffLocationId('');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `allowedUsers/${emailTrimmed}`);
       setAddError('Lỗi khi thêm người dùng. Vui lòng kiểm tra quyền quản trị.');
@@ -735,6 +984,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
                             <button
                               type="button"
+                              onClick={() => handleApproveRequest(req, 'storeStaff')}
+                              disabled={isThisUpdating}
+                              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Store className="w-3.5 h-3.5" />
+                              <span>{isThisUpdating ? 'Đang duyệt...' : 'Duyệt – NV cửa hàng'}</span>
+                            </button>
+
+                            <button
+                              type="button"
                               onClick={() => handleRejectRequest(req)}
                               disabled={isThisUpdating}
                               className="px-3 py-2 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
@@ -744,7 +1003,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             </button>
                           </>
                         ) : (
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <button
                               type="button"
                               onClick={() => handleApproveRequest(req, 'technician')}
@@ -761,6 +1020,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             >
                               Đổi sang Requester
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleApproveRequest(req, 'storeStaff')}
+                              disabled={isThisUpdating}
+                              className="px-2.5 py-1.5 bg-slate-100 hover:bg-teal-50 text-slate-700 hover:text-teal-700 border border-slate-200 rounded-lg text-[11px] font-bold"
+                            >
+                              Đổi sang NV cửa hàng
+                            </button>
                           </div>
                         )}
                       </div>
@@ -775,7 +1042,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         /* Allowlist view */
         <div className="space-y-4 animate-in fade-in">
           {/* Role explanation cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
             <div className="p-3 bg-purple-50 border border-purple-200 rounded-2xl">
               <div className="flex items-center gap-1.5 font-bold text-purple-900 mb-1">
                 <Shield className="w-4 h-4 text-purple-600" />
@@ -802,7 +1069,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 <span>requester</span>
               </div>
               <p className="text-emerald-700 text-[11px] leading-relaxed">
-                Gửi yêu cầu sửa chữa cơ sở vật chất và chỉ theo dõi tiến độ các yêu cầu của bản thân.
+                Gửi yêu cầu sửa chữa cơ sở vật chất và theo dõi tiến độ theo các cơ sở được phân công.
+              </p>
+            </div>
+
+            <div className="p-3 bg-teal-50 border border-teal-200 rounded-2xl">
+              <div className="flex items-center gap-1.5 font-bold text-teal-900 mb-1">
+                <Store className="w-4 h-4 text-teal-600" />
+                <span>storeStaff</span>
+              </div>
+              <p className="text-teal-700 text-[11px] leading-relaxed">
+                Nhân viên cửa hàng (cố định 1 cơ sở): gửi yêu cầu sửa chữa chờ CHT xác nhận và theo dõi yêu cầu của mình.
               </p>
             </div>
 
@@ -841,6 +1118,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             <option value="admin">Quản trị viên (admin)</option>
             <option value="technician">Kỹ thuật viên (technician)</option>
             <option value="requester">Người yêu cầu (requester)</option>
+            <option value="storeStaff">Nhân viên cửa hàng (storeStaff)</option>
             <option value="viewer">Người xem (viewer)</option>
           </select>
         </div>
@@ -937,11 +1215,41 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                                   onClick={() => {
                                     setEditLocationTarget(u);
                                     setEditLocationIds(u.locationIds && u.locationIds.length > 0 ? u.locationIds : locations.length > 0 ? [locations[0].id] : []);
+                                    setEditLocationSwitchesToRequester(false);
                                     setIsEditLocationModalOpen(true);
                                   }}
                                   className="text-[10px] font-bold text-blue-600 hover:text-blue-800 hover:underline cursor-pointer ml-1"
                                 >
                                   [Sửa vị trí]
+                                </button>
+                              </div>
+                            )}
+                            {u.role === 'storeStaff' && (
+                              <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                                <span className="text-[10px] text-slate-400 font-semibold flex items-center gap-0.5">
+                                  <Store className="w-3 h-3 text-teal-600" /> Cơ sở:
+                                </span>
+                                {u.staffLocationId ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200">
+                                    {locations.find((l) => l.id === u.staffLocationId)?.name || u.staffLocationId}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                                    <AlertCircle className="w-3 h-3 text-amber-500" />
+                                    Chưa gán cơ sở
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditStaffLocationTarget(u);
+                                    setEditStaffLocationId(u.staffLocationId || (locations.length > 0 ? locations[0].id : ''));
+                                    setEditStaffSwitchesToStoreStaff(false);
+                                    setIsEditStaffLocationModalOpen(true);
+                                  }}
+                                  className="text-[10px] font-bold text-teal-700 hover:text-teal-900 hover:underline cursor-pointer ml-1"
+                                >
+                                  [Đổi cơ sở]
                                 </button>
                               </div>
                             )}
@@ -962,6 +1270,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                             <option value="admin">Quản trị viên (admin)</option>
                             <option value="technician">Kỹ thuật viên (technician)</option>
                             <option value="requester">Người yêu cầu (requester)</option>
+                            <option value="storeStaff">Nhân viên cửa hàng (storeStaff)</option>
                             <option value="viewer">Người xem (viewer)</option>
                           </select>
                         )}
@@ -1160,6 +1469,30 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
                   <label
                     className={`p-2.5 rounded-xl border flex items-center gap-2 cursor-pointer transition-all ${
+                      newRole === 'storeStaff'
+                        ? 'border-teal-500 bg-teal-50 text-teal-900 font-bold ring-1 ring-teal-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="role"
+                      value="storeStaff"
+                      checked={newRole === 'storeStaff'}
+                      onChange={() => {
+                        setNewRole('storeStaff');
+                        if (!newStaffLocationId && locations.length > 0) {
+                          setNewStaffLocationId(locations[0].id);
+                        }
+                      }}
+                      className="sr-only"
+                    />
+                    <Store className="w-4 h-4 text-teal-600 shrink-0" />
+                    <span>Nhân viên cửa hàng</span>
+                  </label>
+
+                  <label
+                    className={`p-2.5 rounded-xl border flex items-center gap-2 cursor-pointer transition-all ${
                       newRole === 'viewer'
                         ? 'border-slate-500 bg-slate-100 text-slate-900 font-bold ring-1 ring-slate-400'
                         : 'border-slate-200 bg-slate-50 text-slate-700'
@@ -1178,6 +1511,40 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   </label>
                 </div>
               </div>
+
+              {/* Requirement: Mandatory SINGLE location selection for storeStaff (staffLocationId) */}
+              {newRole === 'storeStaff' && (
+                <div className="p-3 bg-teal-50/70 border border-teal-200 rounded-2xl space-y-2 animate-in fade-in">
+                  <label className="text-xs font-bold text-teal-950 flex items-center gap-1.5">
+                    <Store className="w-3.5 h-3.5 text-teal-600" />
+                    <span>Cơ sở cố định (chọn đúng 1 cơ sở) <span className="text-rose-500">*</span></span>
+                  </label>
+                  <p className="text-[11px] text-teal-800 leading-tight">
+                    Nhân viên cửa hàng chỉ được tạo yêu cầu cho đúng 1 cơ sở này (lưu vào trường staffLocationId).
+                  </p>
+                  <select
+                    required
+                    value={newStaffLocationId}
+                    onChange={(e) => {
+                      setNewStaffLocationId(e.target.value);
+                      setAddError(null);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-teal-300 bg-white text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-teal-500"
+                  >
+                    <option value="">-- Chọn 1 cơ sở --</option>
+                    {locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.name}
+                      </option>
+                    ))}
+                  </select>
+                  {!newStaffLocationId && (
+                    <p className="text-[10px] text-rose-600 font-semibold">
+                      * Bắt buộc chọn đúng 1 cơ sở
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Requirement: Location selection for Requester */}
               {newRole === 'requester' && (
@@ -1476,6 +1843,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 onClick={() => {
                   setIsEditLocationModalOpen(false);
                   setEditLocationTarget(null);
+                  setEditLocationSwitchesToRequester(false);
                 }}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
               >
@@ -1488,6 +1856,168 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 className="px-5 py-2 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white shadow-xs hover:shadow-md transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
               >
                 {isSavingLocations ? 'Đang lưu...' : 'Lưu thay đổi'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: Phê duyệt Nhân viên cửa hàng (chọn đúng 1 cơ sở -> staffLocationId) */}
+      {isApproveStaffModalOpen && approveStaffTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
+                  <Store className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-black text-slate-900 text-sm">Duyệt cấp quyền: Nhân viên cửa hàng</h3>
+                  <p className="text-[11px] text-slate-500 font-mono">{approveStaffTarget.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsApproveStaffModalOpen(false);
+                  setApproveStaffTarget(null);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <p className="text-xs text-slate-600">
+                Nhân viên: <strong>{approveStaffTarget.name || approveStaffTarget.email}</strong>
+              </p>
+              <div className="p-3 bg-teal-50/70 border border-teal-200 rounded-2xl space-y-2">
+                <label className="text-xs font-bold text-teal-950 flex items-center gap-1.5">
+                  <Store className="w-3.5 h-3.5 text-teal-600" />
+                  <span>Chọn đúng 1 cơ sở cố định <span className="text-rose-500">*</span></span>
+                </label>
+                <p className="text-[11px] text-teal-800 leading-tight">
+                  Tài khoản Nhân viên cửa hàng chỉ gửi yêu cầu cho đúng cơ sở này (lưu vào staffLocationId).
+                </p>
+                <select
+                  value={approveStaffLocationId}
+                  onChange={(e) => setApproveStaffLocationId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-teal-300 bg-white text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-teal-500"
+                >
+                  <option value="">-- Chọn 1 cơ sở --</option>
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsApproveStaffModalOpen(false);
+                  setApproveStaffTarget(null);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmApproveStoreStaff}
+                disabled={!approveStaffLocationId || isUpdating === approveStaffTarget.email.toLowerCase()}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white shadow-xs hover:shadow-md transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+              >
+                {isUpdating === approveStaffTarget.email.toLowerCase() ? 'Đang duyệt...' : 'Xác nhận & Cấp quyền'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 4: Gán / Đổi cơ sở cố định (staffLocationId) cho Nhân viên cửa hàng */}
+      {isEditStaffLocationModalOpen && editStaffLocationTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
+                  <Store className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-black text-slate-900 text-sm">
+                    {editStaffSwitchesToStoreStaff
+                      ? 'Chuyển sang Nhân viên cửa hàng'
+                      : 'Đổi cơ sở cho Nhân viên cửa hàng'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-mono">{editStaffLocationTarget.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsEditStaffLocationModalOpen(false);
+                  setEditStaffLocationTarget(null);
+                  setEditStaffSwitchesToStoreStaff(false);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <p className="text-xs text-slate-600">
+                Nhân sự: <strong>{editStaffLocationTarget.name || editStaffLocationTarget.email}</strong> (Nhân viên cửa hàng)
+              </p>
+              <div className="p-3 bg-teal-50/70 border border-teal-200 rounded-2xl space-y-2">
+                <label className="text-xs font-bold text-teal-950 flex items-center gap-1.5">
+                  <Store className="w-3.5 h-3.5 text-teal-600" />
+                  <span>Chọn đúng 1 cơ sở <span className="text-rose-500">*</span></span>
+                </label>
+                <select
+                  value={editStaffLocationId}
+                  onChange={(e) => setEditStaffLocationId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-teal-300 bg-white text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-teal-500"
+                >
+                  <option value="">-- Chọn 1 cơ sở --</option>
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+                {!editStaffLocationId && (
+                  <p className="text-[10px] text-rose-600 font-bold">
+                    * Bắt buộc chọn đúng 1 cơ sở
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsEditStaffLocationModalOpen(false);
+                  setEditStaffLocationTarget(null);
+                  setEditStaffSwitchesToStoreStaff(false);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveStaffLocation}
+                disabled={isSavingStaffLocation || !editStaffLocationId}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white shadow-xs hover:shadow-md transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+              >
+                {isSavingStaffLocation ? 'Đang lưu...' : 'Lưu thay đổi'}
               </button>
             </div>
           </div>

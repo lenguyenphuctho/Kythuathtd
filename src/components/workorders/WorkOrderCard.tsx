@@ -10,7 +10,7 @@ import {
   hasNonTechnicalAssignee,
   isWorkOrderCompleted,
 } from '../../types';
-import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
+import { PriorityBadge, StatusBadge, AcknowledgmentBadge, NewOrderStageBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
 import { isWorkOrderOverdue } from '../../utils/maintenanceUtils';
 import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
@@ -91,7 +91,10 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
             </span>
           )}
         </div>
-        <StatusBadge status={workOrder.status} workOrder={workOrder} />
+        <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+          <StatusBadge status={workOrder.status} workOrder={workOrder} />
+          <NewOrderStageBadge workOrder={workOrder} />
+        </div>
       </div>
 
       {/* Title */}
@@ -157,7 +160,7 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
               <span>Người này không còn vai trò kỹ thuật</span>
             </span>
           )}
-          <AcknowledgmentBadge workOrder={workOrder} compact />
+          {workOrder.status !== 'Mới' && <AcknowledgmentBadge workOrder={workOrder} compact />}
         </div>
 
         <div className="flex items-center gap-2">

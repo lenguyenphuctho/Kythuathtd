@@ -168,8 +168,8 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
       }
       if (historyStatusFilter !== 'all') {
         const s = item.meta.status;
-        if (historyStatusFilter === 'approved' && s !== 'Đã duyệt') return false;
-        if (historyStatusFilter === 'pending' && s !== 'Chờ duyệt') return false;
+        if (historyStatusFilter === 'approved' && s !== 'Đã nghiệm thu') return false;
+        if (historyStatusFilter === 'pending' && s !== 'Chờ nghiệm thu') return false;
         if (historyStatusFilter === 'overdue' && s !== 'Quá hạn') return false;
         if (
           historyStatusFilter === 'in_progress' &&
@@ -195,8 +195,8 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
     let pending = 0;
     let overdue = 0;
     filteredHistory.forEach((item) => {
-      if (item.meta.status === 'Đã duyệt') approved += 1;
-      else if (item.meta.status === 'Chờ duyệt') pending += 1;
+      if (item.meta.status === 'Đã nghiệm thu') approved += 1;
+      else if (item.meta.status === 'Chờ nghiệm thu') pending += 1;
       else if (item.meta.status === 'Quá hạn') overdue += 1;
     });
     return {
@@ -481,8 +481,8 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
               >
                 <option value="all">Tất cả</option>
                 <option value="in_progress">Đang làm</option>
-                <option value="pending">Chờ duyệt</option>
-                <option value="approved">Đã duyệt</option>
+                <option value="pending">Chờ nghiệm thu</option>
+                <option value="approved">Đã nghiệm thu</option>
                 <option value="overdue">Quá hạn</option>
               </select>
             </div>
@@ -495,11 +495,11 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
               <strong className="text-slate-900 font-bold">{historySummary.total}</strong>
             </div>
             <div className="flex items-center gap-1.5 text-emerald-700">
-              <span>Đã duyệt:</span>
+              <span>Đã nghiệm thu:</span>
               <strong className="font-bold">{historySummary.approved}</strong>
             </div>
             <div className="flex items-center gap-1.5 text-orange-700">
-              <span>Đang chờ:</span>
+              <span>Chờ nghiệm thu:</span>
               <strong className="font-bold">{historySummary.pending}</strong>
             </div>
             <div className="flex items-center gap-1.5 text-rose-700">
@@ -549,8 +549,8 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
                       <th className="py-2.5 px-3 text-right">Tiến độ</th>
                       <th className="py-2.5 px-3 text-right">Không đạt</th>
                       <th className="py-2.5 px-3 text-center">KC</th>
-                      <th className="py-2.5 px-3">Ngày gửi duyệt</th>
-                      <th className="py-2.5 px-3">Ngày duyệt</th>
+                      <th className="py-2.5 px-3">Ngày gửi nghiệm thu</th>
+                      <th className="py-2.5 px-3">Ngày nghiệm thu</th>
                       <th className="py-2.5 px-3.5">Trạng thái</th>
                     </tr>
                   </thead>
@@ -698,13 +698,13 @@ export const PeriodicStatusAndHistorySection: React.FC<PeriodicStatusAndHistoryS
                         )}
                       </div>
                       <div className="col-span-2">
-                        Gửi duyệt:{' '}
+                        Gửi nghiệm thu:{' '}
                         <strong className="text-slate-800">
                           {item.submittedAt ? formatDateTime(item.submittedAt) : 'Chưa gửi'}
                         </strong>
                         {item.approvedAt && (
                           <>
-                            {' • '}Duyệt:{' '}
+                            {' • '}Nghiệm thu:{' '}
                             <strong className="text-emerald-700">
                               {formatDateTime(item.approvedAt)}
                             </strong>

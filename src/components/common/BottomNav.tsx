@@ -7,7 +7,6 @@ import {
   MapPin,
   MoreHorizontal,
   CalendarCheck,
-  Zap,
   BarChart3,
   FileText,
   Users,
@@ -17,6 +16,7 @@ import {
   Plus,
   Eye,
   ArrowRightLeft,
+  Wrench,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
@@ -25,6 +25,7 @@ export type NavTab =
   | 'workorders'
   | 'inventory'
   | 'equipment'
+  | 'toolkits'
   | 'maintenance'
   | 'costs'
   | 'electrical'
@@ -40,6 +41,8 @@ interface BottomNavProps {
   openNewRequest?: () => void;
   lowStockCount?: number;
   pendingRequestsCount?: number;
+  requesterWorkOrderBadgeCount?: number;
+  hasToolKitAlert?: boolean;
   onOpenCreateQuickAssign?: () => void;
   onOpenTechSelfCreate?: () => void;
   adminViewAsTech?: boolean;
@@ -51,6 +54,8 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   onTabChange,
   lowStockCount = 0,
   pendingRequestsCount = 0,
+  requesterWorkOrderBadgeCount = 0,
+  hasToolKitAlert = false,
   onOpenCreateQuickAssign,
   onOpenTechSelfCreate,
   adminViewAsTech = false,
@@ -90,16 +95,16 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       color: 'text-blue-600 bg-blue-50',
     },
     {
+      id: 'toolkits' as NavTab,
+      label: 'Đồ nghề & Thiết bị',
+      icon: Wrench,
+      color: 'text-amber-600 bg-amber-50',
+    },
+    {
       id: 'maintenance' as NavTab,
       label: 'Bảo dưỡng & An toàn',
       icon: CalendarCheck,
       color: 'text-indigo-600 bg-indigo-50',
-    },
-    {
-      id: 'electrical' as NavTab,
-      label: 'Hệ thống điện & Công tơ',
-      icon: Zap,
-      color: 'text-amber-600 bg-amber-50',
     },
     {
       id: 'costs' as NavTab,
@@ -141,9 +146,9 @@ export const BottomNav: React.FC<BottomNavProps> = ({
 
   const isMoreActive =
     activeTab === 'equipment' ||
+    activeTab === 'toolkits' ||
     activeTab === 'maintenance' ||
     activeTab === 'costs' ||
-    activeTab === 'electrical' ||
     activeTab === 'reports' ||
     activeTab === 'locations' ||
     activeTab === 'users' ||
@@ -303,11 +308,13 @@ export const BottomNav: React.FC<BottomNavProps> = ({
             >
               <div className={`p-1 rounded-xl relative ${isMoreActive ? 'bg-blue-50 text-blue-600' : ''}`}>
                 <MoreHorizontal className="w-5 h-5" />
-                {pendingRequestsCount > 0 && (
+                {pendingRequestsCount > 0 ? (
                   <span className="absolute -top-1 -right-1 w-4 h-4 bg-rose-500 text-white rounded-full text-[9px] font-black flex items-center justify-center animate-pulse">
                     {pendingRequestsCount}
                   </span>
-                )}
+                ) : hasToolKitAlert ? (
+                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 bg-rose-600 rounded-full ring-2 ring-white" />
+                ) : null}
               </div>
               <span className="text-[11px] mt-0.5 tracking-tight">Thêm</span>
             </button>
@@ -318,6 +325,8 @@ export const BottomNav: React.FC<BottomNavProps> = ({
             {simpleNavItems.map((item) => {
               const Icon = item.icon;
               const isItemActive = activeTab === item.id;
+              const showRequesterBadge =
+                isRequester && item.id === 'workorders' && requesterWorkOrderBadgeCount > 0;
               return (
                 <button
                   key={item.id}
@@ -326,8 +335,13 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                     isItemActive ? 'text-blue-600 font-bold' : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  <div className={`p-1 rounded-xl ${isItemActive ? 'bg-blue-50 text-blue-600' : ''}`}>
+                  <div className={`p-1 rounded-xl relative ${isItemActive ? 'bg-blue-50 text-blue-600' : ''}`}>
                     <Icon className="w-5 h-5" />
+                    {showRequesterBadge && (
+                      <span className="absolute -top-1 -right-1.5 min-w-[16px] h-4 px-1 bg-rose-600 text-white rounded-full text-[9px] font-black flex items-center justify-center">
+                        {requesterWorkOrderBadgeCount > 99 ? '99+' : requesterWorkOrderBadgeCount}
+                      </span>
+                    )}
                   </div>
                   <span className="text-[11px] mt-0.5 tracking-tight">{item.label}</span>
                 </button>
@@ -401,6 +415,9 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                   >
                     <div className={`p-2.5 rounded-xl shrink-0 ${item.color} relative`}>
                       <Icon className="w-5 h-5" />
+                      {item.id === 'toolkits' && hasToolKitAlert && (
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-600 ring-2 ring-white" />
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-bold text-slate-800 leading-tight">

@@ -12,6 +12,7 @@ import {
   BarChart3,
   FileText,
   Lock,
+  Wrench,
 } from 'lucide-react';
 import { NavTab } from './BottomNav';
 import { useAuth } from '../../context/AuthContext';
@@ -22,6 +23,7 @@ interface SidebarProps {
   workOrderCount?: number;
   lowStockCount?: number;
   pendingRequestsCount?: number;
+  hasToolKitAlert?: boolean;
   onOpenQuickAssign?: () => void;
 }
 
@@ -31,9 +33,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   workOrderCount,
   lowStockCount,
   pendingRequestsCount,
+  hasToolKitAlert = false,
   onOpenQuickAssign,
 }) => {
-  const { isAdmin, isRequester, isViewer } = useAuth();
+  const { isAdmin, isTechnician, isRequester, isViewer } = useAuth();
 
   const mainNav = [
     {
@@ -47,6 +50,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'Quản lý công việc',
       icon: CheckSquare,
       badge: workOrderCount,
+      badgeColor: isRequester ? 'bg-rose-600 text-white' : undefined,
       hide: false,
     },
     {
@@ -70,10 +74,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       hide: isRequester,
     },
     {
-      id: 'electrical' as NavTab,
-      label: 'Hệ thống điện & Công tơ',
-      icon: Zap,
-      hide: isRequester || isViewer,
+      id: 'toolkits' as NavTab,
+      label: 'Đồ nghề & Thiết bị',
+      icon: Wrench,
+      dotAlert: hasToolKitAlert,
+      hide: !(isAdmin || isTechnician),
     },
     {
       id: 'costs' as NavTab,
@@ -125,9 +130,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
 
         <div>
-          <div className="px-3 mb-2 text-xs font-bold uppercase tracking-wider text-slate-400">
-            Hệ thống chính (Phase 1)
-          </div>
           <nav className="space-y-1">
             {mainNav.map((item) => {
               const Icon = item.icon;
@@ -146,19 +148,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <Icon className={`w-5 h-5 ${isActive ? 'text-white' : 'text-slate-500'}`} />
                     <span>{item.label}</span>
                   </div>
-                  {item.badge !== undefined && item.badge > 0 && (
-                    <span
-                      className={`text-xs px-2 py-0.5 rounded-full font-bold ${
-                        item.badgeColor
-                          ? item.badgeColor
-                          : isActive
-                          ? 'bg-blue-800 text-white'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {'dotAlert' in item && item.dotAlert && (
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full ${
+                          isActive ? 'bg-rose-300 ring-2 ring-white' : 'bg-rose-600'
+                        }`}
+                        aria-label="Có kiểm kê cần xử lý"
+                      />
+                    )}
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded-full font-bold ${
+                          item.badgeColor
+                            ? item.badgeColor
+                            : isActive
+                            ? 'bg-blue-800 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </div>
                 </button>
               );
             })}

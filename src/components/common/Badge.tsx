@@ -24,13 +24,16 @@ export const StatusBadge: React.FC<{ status: WorkOrderStatus | string; workOrder
   workOrder,
 }) => {
   const meta = getStatusMeta(status);
-  const label =
+  const tooltip =
     status === 'Chờ duyệt' && workOrder
       ? getWorkOrderApproverInfo(workOrder).badgeText
-      : meta.label;
+      : undefined;
   return (
-    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border ${meta.badgeClass}`}>
-      {label}
+    <span
+      title={tooltip}
+      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${meta.badgeClass}`}
+    >
+      {meta.label}
     </span>
   );
 };
@@ -48,6 +51,104 @@ export const RoleBadge: React.FC<{ role?: UserRole }> = ({ role }) => {
   return (
     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border ${getRoleBadgeClass(role)}`}>
       {getRoleName(role)}
+    </span>
+  );
+};
+
+function formatAcknowledgedDateTimeHcm(iso?: string | null): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const timePart = d.toLocaleTimeString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const datePart = d.toLocaleDateString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      day: '2-digit',
+      month: '2-digit',
+    });
+    return `${timePart} ${datePart}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Hiển thị cố định và đồng nhất 3 giai đoạn của trạng thái "Mới":
+ * 1. "Chưa giao" (chưa có người phụ trách)
+ * 2. "Đã giao, chưa nhận" (đã giao nhưng kỹ thuật viên chưa bấm nhận)
+ * 3. "Đã nhận lúc <giờ ngày>" (đã nhận, chưa bắt đầu xử lý)
+ * Dùng đúng logic xác định hiện có, không đổi dữ liệu.
+ */
+export const NewOrderStageBadge: React.FC<{
+  workOrder: {
+    status?: WorkOrderStatus | string;
+    assigneeId?: string;
+    assigneeType?: string;
+    assigneeIds?: string[];
+    acknowledged?: boolean;
+    assignedAt?: string | null;
+    acknowledgedAt?: string | null;
+  };
+}> = ({ workOrder }) => {
+  if (workOrder.status !== 'Mới') return null;
+
+  const isUnassigned =
+    !workOrder.assigneeId &&
+    workOrder.assigneeType !== 'team' &&
+    !(workOrder.assigneeIds && workOrder.assigneeIds.length > 0);
+
+  if (isUnassigned) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-300 whitespace-nowrap"
+        title="Công việc mới chưa giao cho kỹ thuật viên"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
+        <span>Chưa giao</span>
+      </span>
+    );
+  }
+
+  // Đã giao nhưng KTV chưa nhận (hoặc giao nhóm chưa ai nhận)
+  if (workOrder.acknowledged === false || (!workOrder.acknowledged && workOrder.assigneeType === 'team')) {
+    const isOverdue4Hours = Boolean(
+      workOrder.assignedAt &&
+        Date.now() - new Date(workOrder.assignedAt).getTime() > 4 * 60 * 60 * 1000
+    );
+
+    return (
+      <span
+        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap ${
+          isOverdue4Hours
+            ? 'bg-rose-50 text-rose-700 border border-rose-300 animate-pulse'
+            : 'bg-amber-50 text-amber-800 border border-amber-300'
+        }`}
+        title={
+          isOverdue4Hours
+            ? 'Đã giao hơn 4 giờ nhưng kỹ thuật viên chưa bấm nhận việc!'
+            : 'Đã giao nhưng kỹ thuật viên chưa bấm nhận việc'
+        }
+      >
+        <span className={`w-1.5 h-1.5 rounded-full ${isOverdue4Hours ? 'bg-rose-600' : 'bg-amber-500'}`} />
+        <span>Đã giao, chưa nhận</span>
+      </span>
+    );
+  }
+
+  // Đã nhận, chưa bắt đầu
+  const timeLabel = formatAcknowledgedDateTimeHcm(workOrder.acknowledgedAt);
+  return (
+    <span
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-300 whitespace-nowrap"
+      title={workOrder.acknowledgedAt ? `Đã nhận lúc: ${workOrder.acknowledgedAt}` : 'Đã nhận việc, chưa bắt đầu xử lý'}
+    >
+      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+      <span>{timeLabel ? `Đã nhận lúc ${timeLabel}` : 'Đã nhận'}</span>
     </span>
   );
 };
@@ -100,17 +201,7 @@ export const AcknowledgmentBadge: React.FC<{
   }
 
   if (workOrder.acknowledged === true) {
-    let timeLabel = '';
-    if (workOrder.acknowledgedAt) {
-      try {
-        const d = new Date(workOrder.acknowledgedAt);
-        const timePart = d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-        const datePart = d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
-        timeLabel = `${timePart} ${datePart}`;
-      } catch {
-        timeLabel = '';
-      }
-    }
+    const timeLabel = formatAcknowledgedDateTimeHcm(workOrder.acknowledgedAt);
 
     return (
       <span

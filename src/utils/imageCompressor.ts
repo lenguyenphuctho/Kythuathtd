@@ -7,6 +7,8 @@
  * - Clear error diagnostics for iPhone Safari camera permissions
  */
 
+import { PHOTO_STORAGE, PhotoStorageMode } from '../config/photoStorage';
+
 export interface CompressionResult {
   dataUrl: string;
   sizeInKb: number;
@@ -159,6 +161,8 @@ export async function compressImage(file: File | Blob): Promise<CompressionResul
 export interface ChecklistImageProcessResult {
   mainBlob: Blob;
   mainSizeBytes: number;
+  mainDataUrl: string;
+  mainDataUrlBytes: number;
   width: number;
   height: number;
   thumbDataUrl: string;
@@ -228,6 +232,18 @@ function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<B
   });
 }
 
+function dataUrlToJpegBlob(dataUrl: string): Blob {
+  const parts = dataUrl.split(',');
+  const base64 = parts[1] || '';
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: 'image/jpeg' });
+}
+
 function drawWithExifOrientation(
   ctx: CanvasRenderingContext2D,
   source: HTMLImageElement,
@@ -283,12 +299,14 @@ function drawWithExifOrientation(
 }
 
 /**
- * Xử lý ảnh checklist ngay trên trình duyệt:
- * - Tự xoay đúng chiều EXIF (ảnh iPhone không bị ngang/ngược)
- * - Resize ảnh chính cạnh dài <= 1600px, JPEG quality 0.8 (~dưới 300KB)
- * - Tạo ảnh thu nhỏ chiều rộng tối đa 240px, JPEG quality 0.6 (~10KB)
+ * Xử lý ảnh ngay trên trình duyệt (tự xoay chuẩn EXIF):
+ * - Khi storageMode === 'firestore': cạnh dài <= 1280px, JPEG chất lượng khởi đầu 0.7 giảm dần cho tới khi data URL <= ~180KB; thumbnail cạnh dài 240px chất lượng 0.6.
+ * - Khi storageMode === 'drive': cạnh dài <= 1600px, JPEG chất lượng 0.8 + thumbnail cạnh dài 240px chất lượng 0.6.
  */
-export async function processChecklistImage(file: File | Blob): Promise<ChecklistImageProcessResult> {
+export async function processChecklistImage(
+  file: File | Blob,
+  storageMode: PhotoStorageMode = PHOTO_STORAGE
+): Promise<ChecklistImageProcessResult> {
   if ('size' in file && file.size > 30 * 1024 * 1024) {
     throw new Error('Dung lượng tệp ảnh gốc quá lớn (>30MB). Vui lòng chọn ảnh nhỏ hơn.');
   }
@@ -348,8 +366,9 @@ export async function processChecklistImage(file: File | Blob): Promise<Checklis
     throw new Error('Không xác định được kích thước ảnh.');
   }
 
-  // 1. Tính kích thước ảnh chính: cạnh dài <= 1600px
-  const MAX_LONG_EDGE = 1600;
+  const isFirestoreMode = storageMode === 'firestore';
+  const MAX_LONG_EDGE = isFirestoreMode ? 1280 : 1600;
+
   let targetWidth = naturalWidth;
   let targetHeight = naturalHeight;
   if (targetWidth > MAX_LONG_EDGE || targetHeight > MAX_LONG_EDGE) {
@@ -362,7 +381,7 @@ export async function processChecklistImage(file: File | Blob): Promise<Checklis
     }
   }
 
-  const mainCanvas = document.createElement('canvas');
+  let mainCanvas = document.createElement('canvas');
   mainCanvas.width = targetWidth;
   mainCanvas.height = targetHeight;
   const mainCtx = mainCanvas.getContext('2d');
@@ -387,22 +406,84 @@ export async function processChecklistImage(file: File | Blob): Promise<Checklis
     drawWithExifOrientation(mainCtx, fallbackImg, rawW, rawH, targetWidth, targetHeight, manualExifOrientation);
   }
 
-  // 2. Tạo ảnh chính JPEG chất lượng 0.8 (hạ nhẹ nếu ảnh quá nhiễu vượt 380KB để giữ nhẹ ~<300KB)
-  let mainBlob = await canvasToJpegBlob(mainCanvas, 0.8);
-  const SOFT_TARGET_BYTES = 350 * 1024;
-  if (mainBlob.size > SOFT_TARGET_BYTES) {
-    const step1 = await canvasToJpegBlob(mainCanvas, 0.72);
-    if (step1.size < mainBlob.size) mainBlob = step1;
-  }
-  if (mainBlob.size > 480 * 1024) {
-    const step2 = await canvasToJpegBlob(mainCanvas, 0.64);
-    if (step2.size < mainBlob.size) mainBlob = step2;
+  let mainBlob: Blob;
+  let mainDataUrl = '';
+  let mainDataUrlBytes = 0;
+
+  if (isFirestoreMode) {
+    // Khởi đầu chất lượng 0.7, hạ dần cho tới khi dung lượng data URL <= ~180KB
+    const MAX_DATA_URL_BYTES = 180 * 1024;
+    const qualitySteps = [0.7, 0.62, 0.54, 0.46, 0.38, 0.32];
+    let currentDataUrl = '';
+
+    for (const q of qualitySteps) {
+      currentDataUrl = mainCanvas.toDataURL('image/jpeg', q);
+      if (currentDataUrl.length <= MAX_DATA_URL_BYTES) {
+        break;
+      }
+    }
+
+    // Nếu ảnh quá nhiều chi tiết khiến q=0.32 vẫn vượt 180KB -> thu nhỏ nhẹ kích thước
+    if (currentDataUrl.length > MAX_DATA_URL_BYTES) {
+      for (const scale of [0.85, 0.7]) {
+        const scaledW = Math.max(1, Math.round(targetWidth * scale));
+        const scaledH = Math.max(1, Math.round(targetHeight * scale));
+        const scaledCanvas = document.createElement('canvas');
+        scaledCanvas.width = scaledW;
+        scaledCanvas.height = scaledH;
+        const scaledCtx = scaledCanvas.getContext('2d');
+        if (!scaledCtx) break;
+        scaledCtx.imageSmoothingEnabled = true;
+        scaledCtx.imageSmoothingQuality = 'high';
+        scaledCtx.drawImage(mainCanvas, 0, 0, scaledW, scaledH);
+
+        for (const q of [0.5, 0.4, 0.32]) {
+          currentDataUrl = scaledCanvas.toDataURL('image/jpeg', q);
+          if (currentDataUrl.length <= MAX_DATA_URL_BYTES) {
+            mainCanvas = scaledCanvas;
+            targetWidth = scaledW;
+            targetHeight = scaledH;
+            break;
+          }
+        }
+        if (currentDataUrl.length <= MAX_DATA_URL_BYTES) {
+          break;
+        }
+        mainCanvas = scaledCanvas;
+        targetWidth = scaledW;
+        targetHeight = scaledH;
+      }
+    }
+
+    mainDataUrl = currentDataUrl;
+    mainDataUrlBytes = currentDataUrl.length;
+    mainBlob = dataUrlToJpegBlob(currentDataUrl);
+  } else {
+    mainBlob = await canvasToJpegBlob(mainCanvas, 0.8);
+    const SOFT_TARGET_BYTES = 350 * 1024;
+    if (mainBlob.size > SOFT_TARGET_BYTES) {
+      const step1 = await canvasToJpegBlob(mainCanvas, 0.72);
+      if (step1.size < mainBlob.size) mainBlob = step1;
+    }
+    if (mainBlob.size > 480 * 1024) {
+      const step2 = await canvasToJpegBlob(mainCanvas, 0.64);
+      if (step2.size < mainBlob.size) mainBlob = step2;
+    }
   }
 
-  // 3. Tạo ảnh thu nhỏ chiều rộng tối đa 240px, JPEG quality 0.6 (~10KB)
-  const MAX_THUMB_WIDTH = 240;
-  const thumbWidth = Math.min(MAX_THUMB_WIDTH, targetWidth);
-  const thumbHeight = Math.max(1, Math.round((targetHeight * thumbWidth) / targetWidth));
+  // Tạo thumbnail cạnh dài tối đa 240px, JPEG quality 0.6
+  const MAX_THUMB_LONG_EDGE = 240;
+  let thumbWidth = targetWidth;
+  let thumbHeight = targetHeight;
+  if (thumbWidth > MAX_THUMB_LONG_EDGE || thumbHeight > MAX_THUMB_LONG_EDGE) {
+    if (thumbWidth >= thumbHeight) {
+      thumbHeight = Math.max(1, Math.round((thumbHeight * MAX_THUMB_LONG_EDGE) / thumbWidth));
+      thumbWidth = MAX_THUMB_LONG_EDGE;
+    } else {
+      thumbWidth = Math.max(1, Math.round((thumbWidth * MAX_THUMB_LONG_EDGE) / thumbHeight));
+      thumbHeight = MAX_THUMB_LONG_EDGE;
+    }
+  }
 
   const thumbCanvas = document.createElement('canvas');
   thumbCanvas.width = thumbWidth;
@@ -422,6 +503,8 @@ export async function processChecklistImage(file: File | Blob): Promise<Checklis
   return {
     mainBlob,
     mainSizeBytes: mainBlob.size,
+    mainDataUrl,
+    mainDataUrlBytes,
     width: targetWidth,
     height: targetHeight,
     thumbDataUrl,

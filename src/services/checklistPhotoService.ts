@@ -1,4 +1,6 @@
-import { auth } from './firebase';
+import { addDoc, collection } from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { PHOTO_STORAGE } from '../config/photoStorage';
 import { WorkOrderPhoto, WorkOrderPhotoPhase } from '../types';
 import { ChecklistImageProcessResult } from '../utils/imageCompressor';
 
@@ -31,14 +33,68 @@ export async function uploadChecklistPhoto(params: {
   itemNo: string;
   phase: WorkOrderPhotoPhase;
   processed: ChecklistImageProcessResult;
+  takenByName?: string;
   onProgress?: (progress: ChecklistPhotoUploadProgress) => void;
   signal?: AbortSignal;
 }): Promise<{ photo: WorkOrderPhoto; folderPath?: string }> {
-  const { workOrderId, itemNo, phase, processed, onProgress, signal } = params;
+  const { workOrderId, itemNo, phase, processed, takenByName, onProgress, signal } = params;
 
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+  }
+
+  if (PHOTO_STORAGE === 'firestore') {
+    if (!processed.mainDataUrl || !processed.thumbDataUrl) {
+      throw new Error('Dữ liệu ảnh sau nén không hợp lệ.');
+    }
+
+    onProgress?.({
+      percent: 60,
+      statusText: 'Đang lưu ảnh...',
+    });
+
+    const nowIso = new Date().toISOString();
+    const resolvedName =
+      (takenByName || '').trim() ||
+      currentUser.displayName ||
+      currentUser.email ||
+      'Kỹ thuật viên';
+
+    const payload: Omit<WorkOrderPhoto, 'id'> = {
+      workOrderId,
+      kind: 'checklist',
+      itemNo,
+      phase,
+      storage: 'firestore',
+      imageData: processed.mainDataUrl,
+      thumb: processed.thumbDataUrl,
+      width: processed.width,
+      height: processed.height,
+      uploadedBy: currentUser.uid,
+      uploadedByName: resolvedName,
+      uploadedAt: nowIso,
+      takenBy: currentUser.uid,
+      takenByName: resolvedName,
+      takenAt: nowIso,
+    };
+
+    try {
+      const docRef = await addDoc(collection(db, 'workOrderPhotos'), payload);
+      onProgress?.({
+        percent: 100,
+        statusText: 'Đã lưu ảnh thành công!',
+      });
+      return {
+        photo: {
+          id: docRef.id,
+          ...payload,
+        },
+      };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'workOrderPhotos');
+      throw err;
+    }
   }
 
   onProgress?.({

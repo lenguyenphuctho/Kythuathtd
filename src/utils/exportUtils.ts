@@ -23,6 +23,7 @@ import {
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
   getDisplayStatus,
+  getWorkOrderStatusLabel,
   isWorkOrderCompleted,
 } from '../types';
 import { loadAndRegisterVietnameseFonts } from './vietnameseFonts';
@@ -818,7 +819,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       workOrder.submittedAt ||
       workOrder.checklistSummary?.submittedAt ||
       submitHistory?.timestamp;
-    const submittedAtText = submittedAtVal ? formatDateTime(submittedAtVal) : 'Chưa gửi duyệt';
+    const submittedAtText = submittedAtVal ? formatDateTime(submittedAtVal) : 'Chưa gửi nghiệm thu';
 
     const isApprovedOrder =
       isWorkOrderCompleted(workOrder) ||
@@ -829,7 +830,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       (isWorkOrderCompleted(workOrder)
         ? workOrder.completedAt || workOrder.closedAt || workOrder.updatedAt
         : undefined);
-    const approvedAtText = approvedAtVal ? formatDateTime(approvedAtVal) : 'Đã duyệt';
+    const approvedAtText = approvedAtVal ? formatDateTime(approvedAtVal) : 'Đã nghiệm thu';
     const approvedByText =
       workOrder.approvedByName || approveHistory?.actorName || 'Quản trị viên';
 
@@ -853,7 +854,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       ],
       [
         { content: 'Trạng thái hiện tại:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-        { content: getDisplayStatus(workOrder.status) },
+        { content: getWorkOrderStatusLabel(workOrder.status) },
         { content: 'Người thực hiện:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: performerName },
       ],
@@ -872,14 +873,14 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       [
         { content: 'Ngày lập phiếu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: formatDate(workOrder.createdAt) },
-        { content: 'Ngày gửi duyệt:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: 'Ngày gửi nghiệm thu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: submittedAtText },
       ],
     ];
 
     if (isApprovedOrder) {
       checklistInfoRows.push([
-        { content: 'Ngày duyệt:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+        { content: 'Ngày nghiệm thu:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: `${approvedAtText} (${approvedByText})` },
         { content: 'Ngày hoàn tất:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: completedAtText },
@@ -929,7 +930,7 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
       ],
       [
         { content: 'Trạng thái hiện tại:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
-        { content: getDisplayStatus(workOrder.status) },
+        { content: getWorkOrderStatusLabel(workOrder.status) },
         { content: 'KTV phụ trách:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: technicianName },
       ],
@@ -1687,7 +1688,7 @@ export async function exportFullBackupExcel(options: FullBackupOptions): Promise
       getWorkOrderOrigin(wo),
       wo.requestingStoreName || locationMap.get(wo.locationId) || 'Chưa gán',
       wo.priority,
-      getDisplayStatus(wo.status),
+      getWorkOrderStatusLabel(wo.status),
       locationMap.get(wo.locationId) || 'Chưa gán',
       getWorkOrderAssigneeDisplay(wo, technicians),
       wo.requesterName || '-',
