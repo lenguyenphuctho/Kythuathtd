@@ -76,6 +76,7 @@ import { WorkOrderMaterialsSection } from './WorkOrderMaterialsSection';
 import { StoreSelfHandlePanel } from './StoreSelfHandlePanel';
 import { ChtTriageActions } from './StoreTriageSection';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { parseWorkOrderCode, recalcCounterAfterDelete } from '../../services/workOrderCodeService';
 
 import {
   doc,
@@ -1254,14 +1255,17 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         updates.status = 'Đang xử lý';
       }
 
+      const previousAssigneeDisplay = getWorkOrderAssigneeDisplay(workOrder, staffUsers);
+      const nextAssigneeDisplay = updates.assigneeName || 'Chưa phân công';
+
       await updateDoc(doc(db, 'workOrders', workOrder.id), updates);
 
       await addDoc(collection(db, 'workOrderHistory'), {
         workOrderId: workOrder.id,
         actorId: userProfile.uid,
         actorName: userProfile.displayName,
-        action: 'Phân công kỹ thuật viên',
-        details: updates.assigneeName ? `Giao việc cho ${updates.assigneeName}` : 'Hủy phân công kỹ thuật viên',
+        action: 'Đổi người phụ trách',
+        details: `Đổi người phụ trách: ${previousAssigneeDisplay} thành ${nextAssigneeDisplay}`,
         timestamp: now,
       });
 
@@ -1428,8 +1432,34 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const handleDelete = async () => {
     try {
       setIsDeleting(true);
+      const deletedCode = workOrder.code;
       await deleteDoc(doc(db, 'workOrders', workOrder.id));
-      onSuccessToast(`Đã xóa công việc ${workOrder.code}`);
+
+      let counterUpdateFailed = false;
+      if (isAdmin && deletedCode) {
+        const parsedCode = parseWorkOrderCode(deletedCode);
+        if (parsedCode) {
+          try {
+            await recalcCounterAfterDelete(
+              parsedCode.type,
+              parsedCode.year,
+              parsedCode.month
+            );
+          } catch (counterErr) {
+            console.error(
+              `[WorkOrderCode] Lỗi cập nhật bộ đếm sau khi xóa ${deletedCode}:`,
+              counterErr
+            );
+            counterUpdateFailed = true;
+          }
+        }
+      }
+
+      if (counterUpdateFailed) {
+        onSuccessToast('Đã xóa việc, nhưng chưa cập nhật được bộ đếm mã');
+      } else {
+        onSuccessToast(`Đã xóa công việc ${deletedCode}`);
+      }
       setShowDeleteConfirm(false);
       onWorkOrderDeleted();
       onClose();
@@ -1936,7 +1966,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
 
                 <div className="flex items-center gap-2 flex-wrap">
                   {/* 0. Technician acknowledges newly assigned work order */}
-                  {isWorkOrderAssignedTo(workOrder, userProfile?.uid) && workOrder.acknowledged === false && (
+                  {isWorkOrderAssignedTo(workOrder, userProfile?.uid) &&
+                    workOrder.acknowledged === false &&
+                    !(isAdmin && workOrder.assigneeType === 'team') && (
                     <button
                       type="button"
                       onClick={handleAcknowledgeOrder}
@@ -1964,19 +1996,6 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                     >
                       <Share2 className="w-3.5 h-3.5" />
                       Gửi Zalo
-                    </button>
-                  )}
-
-                  {/* 1. Unassigned: Technician can claim order */}
-                  {!workOrder.assigneeId && isTechnician && (
-                    <button
-                      type="button"
-                      onClick={handleClaimOrder}
-                      disabled={isUpdatingStatus}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white font-bold hover:bg-blue-700 active:scale-95 transition-all shadow-xs"
-                    >
-                      <UserCheck className="w-4 h-4" />
-                      Nhận xử lý công việc này
                     </button>
                   )}
 
@@ -2842,14 +2861,16 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       {workOrder.acknowledged && (
                         <span className="text-[10px] text-emerald-700 font-medium bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
                           {workOrder.acknowledgedByName
-                            ? `Đã nhận: ${workOrder.acknowledgedByName}`
+                            ? `Kỹ thuật viên đã nhận: ${workOrder.acknowledgedByName}`
                             : 'Đã nhận việc'}
                         </span>
                       )}
                     </div>
 
                     {/* Technician Acknowledge Button if not acknowledged */}
-                    {isWorkOrderAssignedTo(workOrder, userProfile?.uid) && workOrder.acknowledged === false && (
+                    {isWorkOrderAssignedTo(workOrder, userProfile?.uid) &&
+                      workOrder.acknowledged === false &&
+                      !(isAdmin && workOrder.assigneeType === 'team') && (
                       <div className="pt-1">
                         <button
                           type="button"
@@ -3945,7 +3966,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       <ConfirmDialog
         isOpen={showDeleteConfirm}
         title="Xóa công việc này?"
-        message={`Bạn có chắc chắn muốn xóa vĩnh viễn công việc "${workOrder.code} - ${workOrder.title}"? Dữ liệu ảnh và lịch sử sẽ không thể phục hồi.`}
+        message={`Bạn có chắc chắn muốn xóa vĩnh viễn công việc "${workOrder.code} - ${workOrder.title}"? Dữ liệu ảnh và lịch sử sẽ không thể phục hồi. Dữ liệu thật nên dùng Hủy việc thay vì Xóa. Xóa là mất hẳn việc và có thể làm thủng số mã.`}
         confirmText="Xác nhận xóa"
         isLoading={isDeleting}
         onConfirm={handleDelete}

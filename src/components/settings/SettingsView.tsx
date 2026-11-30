@@ -50,6 +50,13 @@ import {
   resolveEnabledMetrics,
   saveKtSummaryEnabledMetrics,
 } from '../../services/ktSummaryService';
+import {
+  WORK_ORDER_CODE_TYPES,
+  WorkOrderCodeType,
+  RecalcWorkOrderCounterResult,
+  recalcCounterAfterDelete,
+  resolveYearMonthHoChiMinh,
+} from '../../services/workOrderCodeService';
 
 interface SettingsViewProps {
   workOrders?: WorkOrder[];
@@ -115,6 +122,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showRegenerateConfirm, setShowRegenerateConfirm] = useState(false);
   const [copiedKtDocId, setCopiedKtDocId] = useState(false);
   const [regeneratedNotice, setRegeneratedNotice] = useState(false);
+
+  // Work Order Code Counter Sync State (Admin only)
+  const [counterSyncMonth, setCounterSyncMonth] = useState<string>(() => {
+    const { year, month } = resolveYearMonthHoChiMinh(new Date());
+    return `${year}-${month}`;
+  });
+  const [isSyncingCounters, setIsSyncingCounters] = useState(false);
+  const [counterSyncResults, setCounterSyncResults] = useState<
+    Array<{
+      type: WorkOrderCodeType;
+      ok: boolean;
+      result?: RecalcWorkOrderCounterResult;
+      error?: string;
+    }> | null
+  >(null);
 
   useEffect(() => {
     setKtMetrics(resolveEnabledMetrics(ktSummaryConfig?.enabledMetrics));
@@ -225,6 +247,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onError('Lỗi khi nạp dữ liệu mẫu');
     } finally {
       setIsSeeding(false);
+    }
+  };
+
+  const handleSyncWorkOrderCounters = async () => {
+    if (!isAdmin) {
+      onError('Chỉ Quản trị viên mới có quyền đồng bộ bộ đếm mã công việc.');
+      return;
+    }
+    const ymMatch = /^(\d{4})-(\d{2})$/.exec(counterSyncMonth.trim());
+    if (!ymMatch) {
+      onError('Vui lòng chọn tháng/năm hợp lệ.');
+      return;
+    }
+    const [, year, month] = ymMatch;
+
+    try {
+      setIsSyncingCounters(true);
+      const results: Array<{
+        type: WorkOrderCodeType;
+        ok: boolean;
+        result?: RecalcWorkOrderCounterResult;
+        error?: string;
+      }> = [];
+
+      for (const codeType of WORK_ORDER_CODE_TYPES) {
+        try {
+          const res = await recalcCounterAfterDelete(codeType, year, month);
+          results.push({ type: codeType, ok: true, result: res });
+        } catch (err: any) {
+          console.error(
+            `[WorkOrderCode] Lỗi đồng bộ bộ đếm ${codeType}_${year}-${month}:`,
+            err
+          );
+          results.push({
+            type: codeType,
+            ok: false,
+            error: err?.message || 'Không thể đồng bộ bộ đếm',
+          });
+        }
+      }
+
+      setCounterSyncResults(results);
+      const hasError = results.some((r) => !r.ok);
+      if (hasError) {
+        onError('Một số bộ đếm chưa cập nhật được, xem chi tiết kết quả bên dưới.');
+      } else {
+        onSuccessToast(`Đã đồng bộ bộ đếm mã công việc tháng ${month}/${year}.`);
+      }
+    } finally {
+      setIsSyncingCounters(false);
     }
   };
 
@@ -980,6 +1052,114 @@ service cloud.firestore {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Bộ đếm mã công việc (Chỉ Admin) */}
+      {isAdmin && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 bg-blue-600 text-white rounded-2xl shadow-xs shrink-0">
+                <RefreshCw className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Bộ đếm mã công việc
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Kiểm tra số thứ tự lớn nhất còn lại của 4 loại mã (CV, BD, AT, SC-DIEN) trong tháng và giảm bộ đếm nếu đang cao hơn.
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100 self-start sm:self-center shrink-0">
+              Chỉ Admin
+            </span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+            <div className="w-full sm:w-52">
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Tháng / Năm
+              </label>
+              <input
+                type="month"
+                value={counterSyncMonth}
+                onChange={(e) => setCounterSyncMonth(e.target.value)}
+                disabled={isSyncingCounters}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSyncWorkOrderCounters}
+              disabled={isSyncingCounters || !counterSyncMonth}
+              className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-xs font-bold shadow-xs transition-all inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+            >
+              {isSyncingCounters ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Đang đồng bộ...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Đồng bộ bộ đếm mã</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+            <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              Chỉ giảm bộ đếm khi đã xóa việc có số lớn nhất; các số ở giữa bị xóa vẫn thủng, dùng Hủy việc thay vì xóa với dữ liệu thật.
+            </span>
+          </div>
+
+          {counterSyncResults && (
+            <div className="space-y-2 pt-1">
+              <div className="text-xs font-bold text-slate-700">Kết quả đồng bộ:</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {counterSyncResults.map((item) => {
+                  const res = item.result;
+                  let lineText = '';
+                  if (!item.ok) {
+                    lineText = `${item.type}: Lỗi — ${item.error || 'Chưa cập nhật được'}`;
+                  } else if (!res?.exists) {
+                    lineText = `${item.type}: chưa có bộ đếm tháng ${res?.month}/${res?.year} (số lớn nhất còn lại ${res?.maxRemainingSeq ?? 0})`;
+                  } else if (res.updated) {
+                    lineText = `${item.type}: bộ đếm ${res.previousSeq} → ${res.newSeq} (số lớn nhất còn lại ${res.maxRemainingSeq})`;
+                  } else {
+                    lineText = `${item.type}: bộ đếm ${res.previousSeq} → ${res.newSeq} (không đổi, số lớn nhất còn lại ${res.maxRemainingSeq})`;
+                  }
+
+                  return (
+                    <div
+                      key={item.type}
+                      className={`p-3 rounded-2xl border text-xs font-medium flex items-start gap-2 ${
+                        !item.ok
+                          ? 'bg-rose-50 border-rose-200 text-rose-800'
+                          : res?.updated
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {!item.ok ? (
+                        <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      ) : res?.updated ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <Info className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                      )}
+                      <span className="break-words">{lineText}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

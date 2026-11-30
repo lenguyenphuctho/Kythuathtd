@@ -105,6 +105,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
   onError,
 }) => {
   const { userProfile, isAdmin, isTechnician, isRequester, userLocationIds } = useAuth();
+  const isTechnicianOnly = isTechnician && !isAdmin;
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Available locations for this user:
@@ -133,11 +134,11 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
   const computedInitialOrigin: WorkOrderRequestOrigin = useMemo(() => {
     if (targetWorkOrder) return getWorkOrderOrigin(targetWorkOrder);
     if (isRequester) return 'Cửa hàng yêu cầu';
-    if (isTechnician) return 'KTV tự tạo';
+    if (isTechnicianOnly) return 'KTV tự tạo';
     if (defaultOrigin) return defaultOrigin;
     if (defaultSource === 'request') return 'Cửa hàng yêu cầu';
     return 'KTV tự tạo'; // Admin default as requested
-  }, [targetWorkOrder, isRequester, isTechnician, defaultOrigin, defaultSource]);
+  }, [targetWorkOrder, isRequester, isTechnicianOnly, defaultOrigin, defaultSource]);
 
   // Request Origin states
   const [requestOrigin, setRequestOrigin] = useState<WorkOrderRequestOrigin>(computedInitialOrigin);
@@ -479,7 +480,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
     // Validation for "Cửa hàng yêu cầu"
     const effectiveOrigin: WorkOrderRequestOrigin = isRequester
       ? 'Cửa hàng yêu cầu'
-      : isTechnician
+      : isTechnicianOnly
       ? 'KTV tự tạo'
       : requestOrigin;
 
@@ -512,7 +513,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       let assignedTechObj: UserProfile | null = null;
       let finalAssignedAt: string | undefined = undefined;
 
-      if (isTechnician) {
+      if (isTechnicianOnly) {
         // Technician creating internal task: locked to self
         finalAssigneeType = 'single';
         finalAssigneeIds = [userProfile.uid];
@@ -564,7 +565,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       // 2. Resolve Source
       const finalSource: WorkOrderSource = isRequester
         ? 'request'
-        : isTechnician
+        : isTechnicianOnly
         ? 'internal'
         : effectiveOrigin === 'Cửa hàng yêu cầu'
         ? 'request'
@@ -572,7 +573,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
 
       // 3. Resolve Status
       let finalStatus = 'Mới';
-      if (isTechnician) {
+      if (isTechnicianOnly) {
         finalStatus = 'Đang xử lý';
       } else if (isAdmin) {
         if (finalAssigneeId || finalAssigneeType === 'team' || finalAssigneeType === 'multiple') {
@@ -662,7 +663,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       }
 
       // 5. CASE B: Create Brand New Work Order
-      const code = await generateNextWorkOrderCode('CV', new Date());
+      const code = await generateNextWorkOrderCode('CV', adminStartDate || new Date());
 
       const newOrderData: Record<string, any> = {
         code,
@@ -695,7 +696,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         }
       }
 
-      if (isTechnician) {
+      if (isTechnicianOnly) {
         newOrderData.selfCreated = true;
         newOrderData.createdBy = userProfile.uid;
         newOrderData.acknowledged = true;
@@ -724,8 +725,8 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         workOrderId: docRef.id,
         actorId: userProfile.uid,
         actorName: userProfile.displayName,
-        action: isTechnician ? 'KTV tự tạo việc' : 'Tạo công việc mới',
-        details: isTechnician
+        action: isTechnicianOnly ? 'KTV tự tạo việc' : 'Tạo công việc mới',
+        details: isTechnicianOnly
           ? `Kỹ thuật viên ${userProfile.displayName} tự khởi tạo và xử lý công việc`
           : `${userProfile.displayName} tạo công việc mới (Nguồn: ${effectiveOrigin}, Phụ trách: ${finalAssigneeName || 'Chờ giao'})`,
         timestamp: now,
@@ -798,7 +799,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
                 <h3 className="text-base font-black tracking-tight">
                   {targetWorkOrder
                     ? `Duyệt & Giao việc [${targetWorkOrder.code}]`
-                    : isTechnician
+                    : isTechnicianOnly
                     ? 'Kỹ thuật viên tự tạo việc'
                     : isRequester
                     ? 'Gửi yêu cầu sửa chữa'
@@ -813,7 +814,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
                 )}
               </div>
               <p className="text-xs text-slate-300">
-                {isTechnician
+                {isTechnicianOnly
                   ? 'Việc tự tạo được tiếp nhận xử lý ngay'
                   : isRequester
                   ? 'Gửi thông tin sự cố đến bộ phận kỹ thuật'
@@ -1540,7 +1541,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
                   <span>
                     {targetWorkOrder
                       ? 'Xác nhận Duyệt & Giao việc'
-                      : isTechnician
+                      : isTechnicianOnly
                       ? 'Khởi tạo & Tiếp nhận làm việc ngay'
                       : isRequester
                       ? 'Gửi yêu cầu sửa chữa'
