@@ -146,14 +146,84 @@ export function getWorkOrderDueYmd(dueDate?: string): string {
 }
 
 /**
+ * Chuẩn hóa chuỗi ngày / ISO timestamp thành YYYY-MM-DD theo múi giờ Asia/Ho_Chi_Minh.
+ */
+export function toHoChiMinhYmdFromRaw(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const dt = new Date(trimmed);
+  if (Number.isNaN(dt.getTime())) {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    return match ? match[1] : '';
+  }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(dt);
+  const y = parts.find((p) => p.type === 'year')?.value;
+  const m = parts.find((p) => p.type === 'month')?.value;
+  const d = parts.find((p) => p.type === 'day')?.value;
+  return y && m && d ? `${y}-${m}-${d}` : '';
+}
+
+/**
+ * Hàm dùng chung duy nhất lấy ngày bắt đầu của công việc (YYYY-MM-DD theo Asia/Ho_Chi_Minh).
+ * Ưu tiên job.startDate nếu có; ngược lại lấy ngày của job.createdAt.
+ */
+export function getJobStartDate(
+  job?: Pick<WorkOrder, 'startDate' | 'createdAt'> | null
+): string {
+  if (!job) return '';
+  if (job.startDate) {
+    const p = parseYmd(job.startDate);
+    if (p) return formatYmd(p.year, p.month, p.day);
+  }
+  return toHoChiMinhYmdFromRaw(job.createdAt);
+}
+
+/**
+ * Hàm dùng chung duy nhất xác định công việc đang ở trạng thái "Hẹn trước".
+ * Chỉ tính theo ngày hiện tại (không ghi Firestore):
+ * đúng khi có startDate hợp lệ, startDate > hôm nay (Asia/Ho_Chi_Minh), và việc chưa kết thúc.
+ */
+export function isScheduledJob(
+  job?: Pick<WorkOrder, 'startDate' | 'status'> | null,
+  todayYmd: string = getTodayHoChiMinh()
+): boolean {
+  if (!job || !job.startDate) return false;
+  if (isWorkOrderCompleted(job) || isStoreTerminalStatus(job.status)) {
+    return false;
+  }
+  const p = parseYmd(job.startDate);
+  if (!p) return false;
+  const startYmd = formatYmd(p.year, p.month, p.day);
+  return startYmd > todayYmd;
+}
+
+/**
+ * Định dạng chuỗi YYYY-MM-DD thành dd/mm để hiển thị nhãn hẹn trước.
+ */
+export function formatYmdDdMm(ymd?: string | null): string {
+  const p = parseYmd(ymd);
+  if (!p) return '';
+  return `${String(p.day).padStart(2, '0')}/${String(p.month).padStart(2, '0')}`;
+}
+
+/**
  * Kiểm tra công việc có quá hạn hay không dựa trên dueDate (ngày lịch Asia/Ho_Chi_Minh).
- * Công việc đang 'Chờ duyệt' hoặc đã 'Hoàn thành' / 'Đã đóng' KHÔNG bị tính là quá hạn.
+ * Công việc đang 'Chờ duyệt', đang 'Hẹn trước', hoặc đã 'Hoàn thành' / 'Đã đóng' KHÔNG bị tính là quá hạn.
  */
 export function isWorkOrderOverdue(
-  wo?: Pick<WorkOrder, 'dueDate' | 'status'> | null,
+  wo?: Pick<WorkOrder, 'dueDate' | 'status' | 'startDate'> | null,
   todayYmd: string = getTodayHoChiMinh()
 ): boolean {
   if (!wo || !wo.dueDate) return false;
+  if (isScheduledJob(wo, todayYmd)) return false;
   if (isWorkOrderCompleted(wo) || isStoreTerminalStatus(wo.status) || wo.status === 'Chờ duyệt') {
     return false;
   }

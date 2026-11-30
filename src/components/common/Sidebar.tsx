@@ -13,6 +13,7 @@ import {
   FileText,
   Lock,
   Wrench,
+  FolderKanban,
 } from 'lucide-react';
 import { NavTab } from './BottomNav';
 import { useAuth } from '../../context/AuthContext';
@@ -79,6 +80,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Wrench,
       dotAlert: hasToolKitAlert,
       hide: !(isAdmin || isTechnician),
+    },
+    {
+      id: 'csvcProjects' as NavTab,
+      label: 'Dự án CSVC',
+      icon: FolderKanban,
+      hide: !(isAdmin || isTechnician || isRequester),
     },
     {
       id: 'costs' as NavTab,

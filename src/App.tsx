@@ -9,6 +9,7 @@ import { DashboardView } from './components/dashboard/DashboardView';
 import { WorkOrderList } from './components/workorders/WorkOrderList';
 import { EquipmentView } from './components/equipment/EquipmentView';
 import { ToolKitsView } from './components/toolkits/ToolKitsView';
+import { CsvcProjectsView } from './components/csvc/CsvcProjectsView';
 import { LocationView } from './components/locations/LocationView';
 import { InventoryView } from './components/inventory/InventoryView';
 import { MaintenanceView } from './components/maintenance/MaintenanceView';
@@ -54,8 +55,14 @@ import {
   isWorkOrderCompleted,
   getEffectiveTechnicians,
   isStoreNonTechStatus,
+  isStoreTerminalStatus,
 } from './types';
-import { checkAndGenerateMaintenanceWorkOrders } from './utils/maintenanceUtils';
+import {
+  checkAndGenerateMaintenanceWorkOrders,
+  getTodayHoChiMinh,
+  toHoChiMinhYmdFromRaw,
+} from './utils/maintenanceUtils';
+import { sendScheduledJobStartedPush } from './services/pushNotificationService';
 import {
   countStandardWorkOrders,
   getRequesterWorkOrderSummary,
@@ -70,6 +77,7 @@ import {
   getDoc,
   onSnapshot,
   query,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -281,6 +289,16 @@ function MainApp() {
     );
   });
 
+  const [pendingCsvcProjectsRoute, setPendingCsvcProjectsRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const url = new URL(window.location.href);
+    return (
+      /^\/csvcprojects(\/|$)/i.test(url.pathname) ||
+      /^#\/?csvcprojects(\/|$|\?)/i.test(url.hash) ||
+      url.searchParams.get('tab')?.toLowerCase() === 'csvcprojects'
+    );
+  });
+
   const [toolKitsInitialSubTab, setToolKitsInitialSubTab] = useState<'personal' | 'shared' | 'checks'>(() => {
     if (typeof window === 'undefined') return 'personal';
     const url = new URL(window.location.href);
@@ -335,6 +353,17 @@ function MainApp() {
       changed = true;
     }
 
+    const isCsvcPath = /^\/csvcprojects(\/|$)/i.test(url.pathname);
+    const isCsvcHash = /^#\/?csvcprojects(\/|$|\?)/i.test(url.hash);
+    const isCsvcTab = url.searchParams.get('tab')?.toLowerCase() === 'csvcprojects';
+    if (isCsvcPath || isCsvcHash || isCsvcTab) {
+      if (isCsvcPath) url.pathname = '/';
+      if (isCsvcHash) url.hash = '';
+      if (isCsvcTab) url.searchParams.delete('tab');
+      setPendingCsvcProjectsRoute(true);
+      changed = true;
+    }
+
     if (changed) {
       const cleanUrl = url.pathname + (url.search ? url.search : '') + url.hash;
       window.history.replaceState({}, '', cleanUrl);
@@ -353,6 +382,19 @@ function MainApp() {
     }
     setPendingToolKitsRoute(false);
   }, [authLoading, currentUser, userProfile, pendingToolKitsRoute, isAdmin, isTechnician]);
+
+  // Xử lý truy cập trực tiếp bằng đường dẫn tới Dự án CSVC (admin, technician, requester)
+  useEffect(() => {
+    if (authLoading || !currentUser || !userProfile) return;
+    if (!pendingCsvcProjectsRoute) return;
+
+    if ((isAdmin || isTechnician || isRequester) && !isViewer && !isStoreStaff) {
+      setActiveTab('csvcProjects');
+    } else {
+      setActiveTab('dashboard');
+    }
+    setPendingCsvcProjectsRoute(false);
+  }, [authLoading, currentUser, userProfile, pendingCsvcProjectsRoute, isAdmin, isTechnician, isRequester, isViewer, isStoreStaff]);
 
   // Chặn nếu người dùng tự sửa hash thành #toolkits trên thanh địa chỉ
   useEffect(() => {
@@ -1105,6 +1147,116 @@ function MainApp() {
     users,
   ]);
 
+  // Ref dữ liệu mới nhất cho bộ quét thông báo việc hẹn trước (chỉ Admin chạy)
+  const latestWorkOrdersRef = useRef<WorkOrder[]>(workOrders);
+  const latestLocationsRef = useRef<LocationItem[]>(locations);
+  const latestUserProfileRef = useRef<UserProfile | null>(userProfile);
+  const notifyingScheduledIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    latestWorkOrdersRef.current = workOrders;
+  }, [workOrders]);
+
+  useEffect(() => {
+    latestLocationsRef.current = locations;
+  }, [locations]);
+
+  useEffect(() => {
+    latestUserProfileRef.current = userProfile;
+  }, [userProfile]);
+
+  // Thông báo đẩy best-effort khi việc hẹn trước đến ngày bắt đầu (CHỈ ADMIN chạy khi mở app & mỗi 30 phút)
+  useEffect(() => {
+    if (
+      !currentUser ||
+      !userProfile ||
+      !isAdmin ||
+      userProfile.role !== 'admin' ||
+      isPendingApproval ||
+      isLoadingData ||
+      isDbLocked
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const scanAndNotifyScheduledJobs = async () => {
+      if (cancelled) return;
+      const todayHcm = getTodayHoChiMinh();
+      const orders = latestWorkOrdersRef.current;
+      const locMap = new Map(latestLocationsRef.current.map((l) => [l.id, l.name]));
+      const actorName = latestUserProfileRef.current?.displayName || 'Quản trị';
+
+      const dueToNotify = orders.filter((wo) => {
+        if (!wo.startDate || wo.startNotifiedAt) return false;
+        if (notifyingScheduledIdsRef.current.has(wo.id)) return false;
+        const startYmd = toHoChiMinhYmdFromRaw(wo.startDate);
+        if (!startYmd || startYmd > todayHcm) return false;
+        // Việc tạo với ngày bắt đầu hôm nay hoặc trước đó KHÔNG gửi thêm (đã có thông báo lúc tạo)
+        const createdYmd = toHoChiMinhYmdFromRaw(wo.createdAt);
+        if (createdYmd && startYmd <= createdYmd) return false;
+        if (isWorkOrderCompleted(wo) || isStoreTerminalStatus(wo.status)) return false;
+        const hasAssignee =
+          Boolean(wo.assigneeId) ||
+          wo.assigneeType === 'team' ||
+          (Array.isArray(wo.assigneeIds) && wo.assigneeIds.length > 0);
+        return hasAssignee;
+      });
+
+      for (const wo of dueToNotify) {
+        if (cancelled) break;
+        notifyingScheduledIdsRef.current.add(wo.id);
+        const sent = await sendScheduledJobStartedPush({
+          workOrderId: wo.id,
+          workOrderCode: wo.code,
+          workOrderTitle: wo.title,
+          locationName: locMap.get(wo.locationId) || wo.requestingStoreName || '',
+          priority: wo.priority,
+          assigneeId: wo.assigneeId,
+          assigneeName: wo.assigneeName,
+          assigneeType: wo.assigneeType,
+          assigneeIds: wo.assigneeIds,
+          actorName,
+        });
+
+        if (sent) {
+          try {
+            await updateDoc(doc(db, 'workOrders', wo.id), {
+              startNotifiedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            console.warn(`Không thể ghi startNotifiedAt cho ${wo.code}:`, err);
+            notifyingScheduledIdsRef.current.delete(wo.id);
+          }
+        } else {
+          notifyingScheduledIdsRef.current.delete(wo.id);
+        }
+      }
+    };
+
+    const initialTimer = setTimeout(() => {
+      scanAndNotifyScheduledJobs();
+    }, 2500);
+
+    const intervalId = setInterval(() => {
+      scanAndNotifyScheduledJobs();
+    }, 30 * 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
+    };
+  }, [
+    currentUser?.uid,
+    userProfile?.role,
+    isAdmin,
+    isPendingApproval,
+    isLoadingData,
+    isDbLocked,
+  ]);
+
   // Navigation guard against unauthorized tab access
   useEffect(() => {
     if (!currentUser) return;
@@ -1121,13 +1273,19 @@ function MainApp() {
       return;
     }
 
+    // 0c. Dự án CSVC dành cho admin, kỹ thuật viên và cửa hàng trưởng (requester)
+    if (activeTab === 'csvcProjects' && !(isAdmin || isTechnician || isRequester)) {
+      setActiveTab('dashboard');
+      return;
+    }
+
     // 1. Non-admin trying to access admin-only tabs
     if (!isAdmin && (activeTab === 'costs' || activeTab === 'users' || activeTab === 'settings')) {
       setActiveTab('dashboard');
       return;
     }
 
-    // 2. Requester can only access dashboard and workorders
+    // 2. Requester can access dashboard, workorders, and csvcProjects
     if (
       isRequester &&
       (activeTab === 'equipment' ||
@@ -1141,11 +1299,12 @@ function MainApp() {
       return;
     }
 
-    // 3. Viewer cannot access inventory, maintenance, reports, toolkits
+    // 3. Viewer cannot access inventory, maintenance, reports, toolkits, csvcProjects
     if (
       isViewer &&
       (activeTab === 'inventory' ||
         activeTab === 'toolkits' ||
+        activeTab === 'csvcProjects' ||
         activeTab === 'maintenance' ||
         activeTab === 'reports')
     ) {
@@ -1363,6 +1522,12 @@ function MainApp() {
             ? () => setActiveTab('toolkits')
             : undefined
         }
+        isCsvcProjectsActive={activeTab === 'csvcProjects'}
+        onOpenCsvcProjects={
+          userProfile?.role === 'technician' || (isAdmin && adminViewAsTech)
+            ? () => setActiveTab('csvcProjects')
+            : undefined
+        }
       />
 
       <div className="flex-1 flex max-w-7xl w-full mx-auto">
@@ -1574,6 +1739,23 @@ function MainApp() {
               onErrorToast={(msg) => addToast('error', msg)}
             />
           )}
+
+          {activeTab === 'csvcProjects' &&
+            (isAdmin || isTechnician || isRequester) &&
+            !isViewer && (
+              <CsvcProjectsView
+                locations={locations}
+                technicians={technicians}
+                workOrders={workOrders}
+                adminViewAsTech={adminViewAsTech}
+                onOpenWorkOrder={(wo) => {
+                  setInspectedWorkOrderReadOnly(false);
+                  setInspectedWorkOrder(wo);
+                }}
+                onSuccessToast={(msg) => addToast('success', msg)}
+                onErrorToast={(msg) => addToast('error', msg)}
+              />
+            )}
 
           {activeTab === 'costs' && isAdmin && (
             <CostsView

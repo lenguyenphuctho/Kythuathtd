@@ -91,7 +91,15 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType, reportDatabaseError } from '../../services/firebase';
 import { InventoryItem, WorkOrderMaterial, ChecklistResultItem, MaintenancePlan, TemplateChecklistSummary, TemplateChecklistResultEntry } from '../../types';
-import { calculateNextDueDate, getFrequencyLabel, getTodayHoChiMinh, getWorkOrderDueYmd, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
+import {
+  calculateNextDueDate,
+  getFrequencyLabel,
+  getTodayHoChiMinh,
+  getWorkOrderDueYmd,
+  isWorkOrderOverdue,
+  isScheduledJob,
+  formatYmdDdMm,
+} from '../../utils/maintenanceUtils';
 import {
   isTemplateChecklistOrder,
   computeTemplateChecklistStats,
@@ -1643,6 +1651,17 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               <StatusBadge status={workOrder.status} workOrder={workOrder} />
               <NewOrderStageBadge workOrder={workOrder} />
               <PriorityBadge priority={workOrder.priority} />
+              {workOrder.orderType === 'planned_repair' && (
+                <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-teal-50 text-teal-700 border border-teal-200">
+                  Sửa chữa thường (Có kế hoạch)
+                </span>
+              )}
+              {isScheduledJob(workOrder) && (
+                <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-sky-50 text-sky-700 border border-sky-200 flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Hẹn trước · bắt đầu {formatYmdDdMm(workOrder.startDate)}</span>
+                </span>
+              )}
               {getWorkOrderOrigin(workOrder) === 'KTV tự tạo' ? (
                 <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-blue-100 text-blue-800 border border-blue-200 flex items-center gap-1">
                   <Wrench className="w-3.5 h-3.5" /> KTV tự tạo
@@ -3091,6 +3110,23 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       <span>{formatDate(workOrder.createdAt)}</span>
                     </div>
                   </div>
+
+                  {workOrder.startDate && (
+                    <div>
+                      <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
+                        Ngày bắt đầu
+                      </span>
+                      <div className="flex items-center gap-2 text-slate-700 flex-wrap">
+                        <Clock className="w-4 h-4 text-sky-500 shrink-0" />
+                        <span className="font-semibold">{formatDate(workOrder.startDate)}</span>
+                        {isScheduledJob(workOrder) && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                            Hẹn trước · bắt đầu {formatYmdDdMm(workOrder.startDate)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">

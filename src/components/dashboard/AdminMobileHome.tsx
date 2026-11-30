@@ -34,7 +34,13 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
-import { addDaysYmd, getTodayHoChiMinh, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
+import {
+  addDaysYmd,
+  getTodayHoChiMinh,
+  isWorkOrderOverdue,
+  getJobStartDate,
+  isScheduledJob,
+} from '../../utils/maintenanceUtils';
 import { PWAInstallBanner } from '../common/PWAInstallBanner';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
@@ -80,16 +86,20 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
   // a. Việc chưa giao
   const unassignedOrders = useMemo(() => {
     return workOrders.filter(
-      (w) => !w.assigneeId && !isWorkOrderCompleted(w)
+      (w) => !w.assigneeId && !isWorkOrderCompleted(w) && !isScheduledJob(w, todayStr)
     );
-  }, [workOrders]);
+  }, [workOrders, todayStr]);
 
   // b. Việc chưa nhận (đã phân công nhưng acknowledged === false)
   const unacknowledgedOrders = useMemo(() => {
     return workOrders.filter(
-      (w) => w.assigneeId && w.acknowledged === false && !isWorkOrderCompleted(w)
+      (w) =>
+        w.assigneeId &&
+        w.acknowledged === false &&
+        !isWorkOrderCompleted(w) &&
+        !isScheduledJob(w, todayStr)
     );
-  }, [workOrders]);
+  }, [workOrders, todayStr]);
 
   // c. Chờ duyệt hoàn thành
   const pendingApprovalOrders = useMemo(() => {
@@ -115,15 +125,13 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
 
   // g. Việc KTV tự tạo trong tháng
   const currentMonthPrefix = useMemo(() => {
-    const d = new Date();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    return `${d.getFullYear()}-${mm}`;
-  }, []);
+    return todayStr.slice(0, 7);
+  }, [todayStr]);
 
   const selfCreatedThisMonth = useMemo(() => {
     return workOrders.filter((w) => {
       if (!w.selfCreated) return false;
-      return (w.createdAt || '').startsWith(currentMonthPrefix);
+      return getJobStartDate(w).startsWith(currentMonthPrefix);
     });
   }, [workOrders, currentMonthPrefix]);
 
@@ -135,9 +143,10 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
         w.source === 'request' &&
         !isStoreNonTechStatus(w.status) &&
         !isWorkOrderCompleted(w) &&
+        !isScheduledJob(w, todayStr) &&
         (w.status === 'Mới' || (!w.assigneeId && w.assigneeType !== 'team' && (!w.assigneeIds || w.assigneeIds.length === 0)))
     );
-  }, [workOrders]);
+  }, [workOrders, todayStr]);
 
   // Combined urgent list
   const urgentItems = useMemo(() => {

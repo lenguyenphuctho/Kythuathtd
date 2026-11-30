@@ -367,7 +367,10 @@ export type PushEventType =
   | 'toolkit_report_handled'
   | 'toolkit_check_opened'
   | 'toolkit_check_submitted'
-  | 'toolkit_check_rework';
+  | 'toolkit_check_rework'
+  | 'csvc_project_assigned'
+  | 'csvc_milestone_completed'
+  | 'scheduled_job_started';
 
 /**
  * Dispatch a push event after a Firestore mutation succeeds.
@@ -550,3 +553,101 @@ export function triggerToolKitCheckReworkPush(params: {
   });
 }
 
+/**
+ * Gửi thông báo đẩy tới các kỹ thuật viên được phân công dự án CSVC.
+ */
+export function triggerCsvcProjectAssignedPush(params: {
+  projectId: string;
+  projectTitle: string;
+  locationName: string;
+  plannedEnd?: string;
+  recipientUids: string[];
+  actorName?: string;
+}): void {
+  if (!params.recipientUids || params.recipientUids.length === 0) return;
+  triggerPushNotification('csvc_project_assigned', params.projectId, {
+    actorName: params.actorName,
+    projectTitle: params.projectTitle,
+    locationName: params.locationName,
+    plannedEnd: params.plannedEnd || '',
+    recipientUids: params.recipientUids,
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Admin khi kỹ thuật viên hoàn thành một mốc của dự án CSVC.
+ */
+export function triggerCsvcMilestoneCompletedPush(params: {
+  projectId: string;
+  projectTitle: string;
+  milestoneTitle: string;
+  locationName?: string;
+  actorName?: string;
+}): void {
+  triggerPushNotification('csvc_milestone_completed', params.projectId, {
+    actorName: params.actorName,
+    projectTitle: params.projectTitle,
+    milestoneTitle: params.milestoneTitle,
+    locationName: params.locationName || '',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy best-effort cho người phụ trách khi việc hẹn trước đến ngày bắt đầu.
+ * Trả về true nếu gọi API thành công (để đánh dấu startNotifiedAt), false nếu lỗi mạng/xác thực.
+ */
+export async function sendScheduledJobStartedPush(params: {
+  workOrderId: string;
+  workOrderCode?: string;
+  workOrderTitle: string;
+  locationName?: string;
+  priority?: string;
+  assigneeId?: string;
+  assigneeName?: string;
+  assigneeType?: string;
+  assigneeIds?: string[];
+  actorName?: string;
+}): Promise<boolean> {
+  try {
+    const user = auth.currentUser;
+    if (!user) return false;
+    const token = await user.getIdToken();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+    const res = await fetch('/api/push', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        event: 'scheduled_job_started',
+        workOrderId: params.workOrderId,
+        extra: {
+          actorName: params.actorName || user.displayName || user.email?.split('@')[0] || 'Quản trị',
+          workOrderCode: params.workOrderCode || '',
+          workOrderTitle: params.workOrderTitle,
+          locationName: params.locationName || '',
+          priority: params.priority || 'trung_binh',
+          assigneeId: params.assigneeId || '',
+          assigneeName: params.assigneeName || '',
+          assigneeType: params.assigneeType || '',
+          assigneeIds: params.assigneeIds || [],
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+    if (!res.ok) {
+      console.warn(`[Push] scheduled_job_started warning (status ${res.status})`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Push] scheduled_job_started failed:', err);
+    return false;
+  }
+}

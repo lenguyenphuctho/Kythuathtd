@@ -49,6 +49,7 @@ import {
   getTodayHoChiMinh,
   addDaysYmd,
   getWorkOrderDueYmd,
+  isScheduledJob,
 } from '../../utils/maintenanceUtils';
 import {
   isPeriodicMaintenanceOrder,
@@ -105,15 +106,17 @@ function matchesAdminQueue(
   userProfile: UserProfile | null,
   todayHcm: string
 ): boolean {
+  const scheduled = isScheduledJob(wo, todayHcm);
   switch (queue) {
     case 'open':
-      return !ADMIN_OPEN_EXCLUDED_STATUSES.includes(wo.status as string);
+      return !ADMIN_OPEN_EXCLUDED_STATUSES.includes(wo.status as string) && !scheduled;
     case 'my_approval':
       return wo.status === 'Chờ duyệt' && canUserApproveWorkOrder(wo, userProfile);
     case 'pending_cht':
       return wo.status === 'Chờ CHT xác nhận';
     case 'unassigned':
       return (
+        !scheduled &&
         !wo.assigneeId &&
         wo.assigneeType !== 'team' &&
         !(wo.assigneeIds && wo.assigneeIds.length > 0) &&
@@ -122,6 +125,7 @@ function matchesAdminQueue(
       );
     case 'unacknowledged':
       return (
+        !scheduled &&
         Boolean(wo.assigneeId) &&
         wo.acknowledged === false &&
         !isWorkOrderCompleted(wo) &&
@@ -129,6 +133,8 @@ function matchesAdminQueue(
       );
     case 'overdue':
       return isWorkOrderOverdue(wo, todayHcm);
+    case 'scheduled':
+      return scheduled;
     case 'done':
       return ADMIN_DONE_STATUSES.includes(wo.status as string);
     default:
@@ -175,6 +181,8 @@ function buildInitialAdminFilterState(initialStatusFilter?: string): AdminFilter
   switch (initialStatusFilter) {
     case 'overdue':
       return { ...base, queue: 'overdue' };
+    case 'scheduled':
+      return { ...base, queue: 'scheduled' };
     case 'unassigned':
       return { ...base, queue: 'unassigned' };
     case 'unacknowledged':
@@ -470,6 +478,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
       unassigned: 0,
       unacknowledged: 0,
       overdue: 0,
+      scheduled: 0,
       done: 0,
     };
     if (!isAdmin) return counts;
@@ -480,6 +489,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
       'unassigned',
       'unacknowledged',
       'overdue',
+      'scheduled',
       'done',
     ];
     for (const wo of adminTypeScopedOrders) {
@@ -869,6 +879,15 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         return false;
       }
 
+      // 1a-scheduled. Việc hẹn trước KHÔNG hiện trong danh sách mặc định; chỉ hiện khi chọn bộ lọc "Sắp tới"
+      const scheduled = isScheduledJob(wo, todayHcm);
+      const isViewingUpcoming = activeChip === 'upcoming' || statusFilter === 'upcoming';
+      if (isViewingUpcoming) {
+        if (!scheduled) return false;
+      } else if (scheduled) {
+        return false;
+      }
+
       // 1b. Mobile Quick Chip Filter & Status shortcuts
       if (
         (activeChip === 'pending' || statusFilter === 'pending') &&
@@ -927,6 +946,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         statusFilter !== 'all' &&
         statusFilter !== 'pending' &&
         statusFilter !== 'overdue' &&
+        statusFilter !== 'upcoming' &&
         statusFilter !== 'my_approval'
       ) {
         if (statusFilter === 'Hoàn thành') {
@@ -1505,6 +1525,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
             { id: 'Chờ duyệt', label: getWorkOrderStatusLabel('Chờ duyệt') },
             { id: 'self_created', label: 'KTV tự tạo' },
             { id: 'overdue', label: 'Quá hạn' },
+            { id: 'upcoming', label: 'Sắp tới' },
             { id: 'Hoàn thành', label: getWorkOrderStatusLabel('Hoàn thành') },
           ].map((chip) => {
             const isSelected = activeChip === chip.id;
@@ -1571,7 +1592,12 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
-                if (e.target.value === 'pending' || e.target.value === 'overdue' || e.target.value === 'my_approval') {
+                if (
+                  e.target.value === 'pending' ||
+                  e.target.value === 'overdue' ||
+                  e.target.value === 'upcoming' ||
+                  e.target.value === 'my_approval'
+                ) {
                   setActiveChip(e.target.value);
                 } else {
                   setActiveChip('all');
@@ -1592,6 +1618,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
               )}
               <option value="pending">Chưa hoàn thành</option>
               <option value="overdue">Quá hạn</option>
+              <option value="upcoming">Sắp tới (Hẹn trước)</option>
               <option value="Mới">{getWorkOrderStatusLabel('Mới')}</option>
               <option value="Đã duyệt">{getWorkOrderStatusLabel('Đã duyệt')}</option>
               <option value="Đang xử lý">{getWorkOrderStatusLabel('Đang xử lý')}</option>

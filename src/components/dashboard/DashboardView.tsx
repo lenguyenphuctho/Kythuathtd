@@ -45,6 +45,9 @@ import { formatDateOnly, formatCurrency } from '../../utils/formatters';
 import {
   getTodayHoChiMinh,
   isWorkOrderOverdue,
+  getJobStartDate,
+  isScheduledJob,
+  toHoChiMinhYmdFromRaw,
 } from '../../utils/maintenanceUtils';
 import { getRequesterWorkOrderSummary } from '../../utils/checklistUtils';
 
@@ -94,11 +97,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const { userProfile, isAdmin, isTechnician, isRequester, userLocationIds } = useAuth();
   const [showAllRequesterLocations, setShowAllRequesterLocations] = useState(false);
 
-  // Basic Metrics calculation
-  const total = workOrders.length;
-  const newOrders = workOrders.filter((w) => w.status === 'Mới');
-  const inProgress = workOrders.filter((w) => w.status === 'Đang xử lý');
-  const waitingMaterial = workOrders.filter((w) => w.status === 'Chờ vật tư');
+  // Overdue calculation (theo ngày Asia/Ho_Chi_Minh, loại trừ Chờ duyệt, Hẹn trước & Hoàn thành/Đã đóng)
+  const now = Date.now();
+  const todayHcm = getTodayHoChiMinh();
+
+  // Basic Metrics calculation (loại trừ việc hẹn trước khỏi các số đếm đang hoạt động)
+  const total = workOrders.filter((w) => !isScheduledJob(w, todayHcm)).length;
+  const newOrders = workOrders.filter((w) => w.status === 'Mới' && !isScheduledJob(w, todayHcm));
+  const inProgress = workOrders.filter((w) => w.status === 'Đang xử lý' && !isScheduledJob(w, todayHcm));
+  const waitingMaterial = workOrders.filter((w) => w.status === 'Chờ vật tư' && !isScheduledJob(w, todayHcm));
   const completed = workOrders.filter((w) => isWorkOrderCompleted(w));
   const lowStockItems = inventoryItems.filter((i) => i.active && i.qty <= i.minQty);
 
@@ -108,9 +115,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
   }, [workOrders, userProfile]);
 
-  // Overdue calculation (theo ngày Asia/Ho_Chi_Minh, loại trừ Chờ duyệt & Hoàn thành/Đã đóng)
-  const now = Date.now();
-  const todayHcm = getTodayHoChiMinh();
   const overdueOrders = workOrders.filter((w) => isWorkOrderOverdue(w, todayHcm));
 
   // Urgent tasks
@@ -118,7 +122,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     (w) =>
       w.priority === 'khan_cap' &&
       !isWorkOrderCompleted(w) &&
-      !isStoreTerminalStatus(w.status)
+      !isStoreTerminalStatus(w.status) &&
+      !isScheduledJob(w, todayHcm)
   );
 
   // Requester specific metrics: dùng CHUNG MỘT hàm đếm getRequesterWorkOrderSummary
@@ -159,26 +164,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 5);
   }, [requesterScopedOrders]);
 
-  // Unassigned new tasks (Việc mới chưa giao)
+  // Unassigned new tasks (Việc mới chưa giao, loại trừ việc hẹn trước)
   const unassignedNewOrders = useMemo(() => {
     return workOrders.filter(
       (w) =>
         !w.assigneeId &&
         w.assigneeType !== 'team' &&
         (!w.assigneeIds || w.assigneeIds.length === 0) &&
-        w.status === 'Mới'
+        w.status === 'Mới' &&
+        !isScheduledJob(w, todayHcm)
     );
-  }, [workOrders]);
+  }, [workOrders, todayHcm]);
 
-  // Unacknowledged assigned tasks (Việc giao chưa được nhận - Requirement 4)
+  // Unacknowledged assigned tasks (Việc giao chưa được nhận - Requirement 4, loại trừ việc hẹn trước)
   const unacknowledgedOrders = useMemo(() => {
     return workOrders.filter(
       (w) =>
         (w.assigneeId || w.assigneeType === 'team' || (w.assigneeIds && w.assigneeIds.length > 0)) &&
         w.acknowledged === false &&
-        !isWorkOrderCompleted(w)
+        !isWorkOrderCompleted(w) &&
+        !isScheduledJob(w, todayHcm)
     );
-  }, [workOrders]);
+  }, [workOrders, todayHcm]);
 
   // Overdue acknowledgment (> 4 hours)
   const overdueUnacknowledgedCount = useMemo(() => {
@@ -220,28 +227,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // === DATES & COSTS ===
   const thisMonthKey = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  }, []);
+    return todayHcm.slice(0, 7);
+  }, [todayHcm]);
 
   const lastMonthKey = useMemo(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  }, []);
+    const [y, m] = todayHcm.split('-').map(Number);
+    const prevY = m === 1 ? y - 1 : y;
+    const prevM = m === 1 ? 12 : m - 1;
+    return `${prevY}-${String(prevM).padStart(2, '0')}`;
+  }, [todayHcm]);
 
   // Hoàn thành trong tháng
   const completedThisMonth = useMemo(() => {
-    return workOrders.filter(
-      (w) =>
-        isWorkOrderCompleted(w) &&
-        (w.completedAt || w.createdAt).startsWith(thisMonthKey)
-    );
+    return workOrders.filter((w) => {
+      if (!isWorkOrderCompleted(w)) return false;
+      const dateYmd = (w.completedAt ? toHoChiMinhYmdFromRaw(w.completedAt) : '') || getJobStartDate(w);
+      return dateYmd.startsWith(thisMonthKey);
+    });
   }, [workOrders, thisMonthKey]);
 
   // Việc KTV tự tạo trong tháng
   const selfCreatedThisMonth = useMemo(() => {
-    return workOrders.filter((w) => w.selfCreated && (w.createdAt || '').startsWith(thisMonthKey));
+    return workOrders.filter((w) => w.selfCreated && getJobStartDate(w).startsWith(thisMonthKey));
   }, [workOrders, thisMonthKey]);
 
   // Tổng chi phí tháng này
@@ -251,7 +258,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (c.date.startsWith(thisMonthKey)) cost += c.amount;
     });
     workOrders.forEach((wo) => {
-      const dateKey = (wo.completedAt || wo.createdAt).substring(0, 7);
+      const dateKey = ((wo.completedAt ? toHoChiMinhYmdFromRaw(wo.completedAt) : '') || getJobStartDate(wo)).substring(0, 7);
       if (dateKey === thisMonthKey) {
         const mat = materialsByOrder.get(wo.id) || 0;
         cost += mat + (wo.laborCost || 0) + (wo.externalCost || 0);
@@ -267,7 +274,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (c.date.startsWith(lastMonthKey)) cost += c.amount;
     });
     workOrders.forEach((wo) => {
-      const dateKey = (wo.completedAt || wo.createdAt).substring(0, 7);
+      const dateKey = ((wo.completedAt ? toHoChiMinhYmdFromRaw(wo.completedAt) : '') || getJobStartDate(wo)).substring(0, 7);
       if (dateKey === lastMonthKey) {
         const mat = materialsByOrder.get(wo.id) || 0;
         cost += mat + (wo.laborCost || 0) + (wo.externalCost || 0);
@@ -284,12 +291,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // 6-Month Cost Trend for SVG Chart
   const monthlyTrends = useMemo(() => {
     const months: { label: string; key: string; total: number }[] = [];
-    const dateObj = new Date();
+    const [curY, curM] = todayHcm.split('-').map(Number);
 
     for (let i = 5; i >= 0; i--) {
-      const d = new Date(dateObj.getFullYear(), dateObj.getMonth() - i, 1);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      const label = `T${d.getMonth() + 1}`;
+      const d = new Date(Date.UTC(curY, curM - 1 - i, 1));
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const label = `T${d.getUTCMonth() + 1}`;
       months.push({ label, key, total: 0 });
     }
 
@@ -300,7 +307,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
 
     workOrders.forEach((wo) => {
-      const mKey = (wo.completedAt || wo.createdAt).substring(0, 7);
+      const mKey = ((wo.completedAt ? toHoChiMinhYmdFromRaw(wo.completedAt) : '') || getJobStartDate(wo)).substring(0, 7);
       const m = months.find((item) => item.key === mKey);
       if (m) {
         const mat = materialsByOrder.get(wo.id) || 0;
@@ -309,13 +316,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
 
     return months;
-  }, [costEntries, workOrders, materialsByOrder]);
+  }, [costEntries, workOrders, materialsByOrder, todayHcm]);
 
   const maxTrendValue = Math.max(...monthlyTrends.map((m) => m.total), 1000000);
 
   // Workload by technician (for Admin)
   const techWorkload = technicians.map((tech) => {
-    const assigned = workOrders.filter((w) => w.assigneeId === tech.uid);
+    const assigned = workOrders.filter((w) => w.assigneeId === tech.uid && !isScheduledJob(w, todayHcm));
     const active = assigned.filter((w) => !isWorkOrderCompleted(w));
     const done = assigned.filter((w) => isWorkOrderCompleted(w));
     return {
@@ -326,13 +333,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
   });
 
-  // Technician personal work orders (loại trừ toàn bộ việc thuộc phạm vi cửa hàng)
+  // Technician personal work orders (loại trừ toàn bộ việc thuộc phạm vi cửa hàng & việc hẹn trước)
   const myWorkOrders = useMemo(() => {
     if (!userProfile) return [];
     return workOrders.filter(
-      (w) => !isStoreNonTechStatus(w.status) && isWorkOrderAssignedTo(w, userProfile.uid)
+      (w) =>
+        !isStoreNonTechStatus(w.status) &&
+        !isScheduledJob(w, todayHcm) &&
+        isWorkOrderAssignedTo(w, userProfile.uid)
     );
-  }, [workOrders, userProfile]);
+  }, [workOrders, userProfile, todayHcm]);
 
   const myInProgress = myWorkOrders.filter((w) => w.status === 'Đang xử lý');
   const myDone = myWorkOrders.filter((w) => isWorkOrderCompleted(w));
@@ -343,7 +353,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       w.assigneeType !== 'team' &&
       (!w.assigneeIds || w.assigneeIds.length === 0) &&
       !isWorkOrderCompleted(w) &&
-      !isStoreNonTechStatus(w.status)
+      !isStoreNonTechStatus(w.status) &&
+      !isScheduledJob(w, todayHcm)
   );
 
   return (

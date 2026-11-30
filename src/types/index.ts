@@ -80,7 +80,35 @@ export type WorkOrderStatus =
   | 'Đã hủy';
 
 export type WorkOrderSource = 'request' | 'internal';
-export type WorkOrderType = 'repair' | 'maintenance' | 'electrical';
+export type WorkOrderType =
+  | 'repair'
+  | 'planned_repair'
+  | 'maintenance'
+  | 'electrical'
+  | 'inspection'
+  | 'installation';
+
+export function isRepairWorkOrderType(orderType?: WorkOrderType | string): boolean {
+  return orderType === 'repair' || orderType === 'planned_repair';
+}
+
+export function getWorkOrderTypeLabel(orderType?: WorkOrderType | string): string {
+  switch (orderType) {
+    case 'planned_repair':
+      return 'Sửa chữa thường (Có kế hoạch)';
+    case 'maintenance':
+      return 'Bảo dưỡng định kỳ';
+    case 'electrical':
+      return 'Sự cố hệ thống điện';
+    case 'inspection':
+      return 'Kiểm tra / Giám định';
+    case 'installation':
+      return 'Lắp đặt mới';
+    case 'repair':
+    default:
+      return 'Sửa chữa sự cố';
+  }
+}
 
 export interface ChecklistResultItem {
   text: string;
@@ -146,6 +174,8 @@ export interface WorkOrder {
   acknowledgedBy?: string | null;
   acknowledgedByName?: string | null;
   notificationHistory?: WorkOrderNotificationRecord[];
+  startDate?: string; // yyyy-mm-dd (Asia/Ho_Chi_Minh), dùng cho việc hẹn trước / xếp tháng
+  startNotifiedAt?: string; // ISO timestamp khi đã gửi thông báo đẩy vào ngày bắt đầu
   dueDate?: string;
   createdAt: string;
   completedAt?: string;
@@ -1282,5 +1312,77 @@ export interface ToolPhoto {
   thumb: string;
   takenBy: string;
   takenAt: string;
+}
+
+// ============================================================
+// Dự án CSVC (Cơ sở vật chất)
+// ============================================================
+
+export type CsvcProjectStatus =
+  | 'Lập kế hoạch'
+  | 'Đang thực hiện'
+  | 'Tạm dừng'
+  | 'Hoàn thành'
+  | 'Đã hủy';
+
+export interface CsvcProject {
+  id: string;
+  title: string;
+  locationId: string;
+  locationName: string;
+  description: string;
+  status: CsvcProjectStatus;
+  plannedStart: string; // yyyy-mm-dd
+  plannedEnd: string; // yyyy-mm-dd
+  actualEnd: string; // yyyy-mm-dd hoặc ''
+  assigneeIds: string[];
+  assigneeNames: string[];
+  linkedOrderIds: string[];
+  createdBy: string;
+  createdByName: string;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+export type CsvcMilestoneStatus = 'Chưa làm' | 'Đang làm' | 'Hoàn thành';
+
+export interface CsvcMilestone {
+  id: string;
+  projectId: string;
+  title: string;
+  dueDate: string; // yyyy-mm-dd
+  order: number;
+  status: CsvcMilestoneStatus;
+  note: string;
+  doneAt: string;
+  doneBy: string;
+  doneByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CsvcPhotoPhase = 'before' | 'after';
+
+export interface CsvcPhoto {
+  id: string;
+  projectId: string;
+  milestoneId: string;
+  phase: CsvcPhotoPhase;
+  imageData: string;
+  thumb: string;
+  takenBy: string;
+  takenAt: string;
+}
+
+export type CsvcLogType = 'tạo' | 'đổi thông tin' | 'đổi trạng thái' | 'mốc' | 'ảnh' | 'liên kết';
+
+export interface CsvcLog {
+  id: string;
+  projectId: string;
+  type: CsvcLogType;
+  text: string;
+  actorId: string;
+  actorName: string;
+  at: string; // ISO
 }
 

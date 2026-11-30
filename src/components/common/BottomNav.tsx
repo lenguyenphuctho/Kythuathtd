@@ -17,6 +17,7 @@ import {
   Eye,
   ArrowRightLeft,
   Wrench,
+  FolderKanban,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
@@ -26,6 +27,7 @@ export type NavTab =
   | 'inventory'
   | 'equipment'
   | 'toolkits'
+  | 'csvcProjects'
   | 'maintenance'
   | 'costs'
   | 'electrical'
@@ -79,6 +81,15 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       label: 'Công việc',
       icon: CheckSquare,
     },
+    ...(isRequester && !isViewer
+      ? [
+          {
+            id: 'csvcProjects' as NavTab,
+            label: 'Dự án CSVC',
+            icon: FolderKanban,
+          },
+        ]
+      : []),
     {
       id: 'profile' as NavTab,
       label: 'Hồ sơ',
@@ -99,6 +110,12 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       label: 'Đồ nghề & Thiết bị',
       icon: Wrench,
       color: 'text-amber-600 bg-amber-50',
+    },
+    {
+      id: 'csvcProjects' as NavTab,
+      label: 'Dự án CSVC',
+      icon: FolderKanban,
+      color: 'text-sky-600 bg-sky-50',
     },
     {
       id: 'maintenance' as NavTab,
@@ -147,6 +164,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   const isMoreActive =
     activeTab === 'equipment' ||
     activeTab === 'toolkits' ||
+    activeTab === 'csvcProjects' ||
     activeTab === 'maintenance' ||
     activeTab === 'costs' ||
     activeTab === 'reports' ||

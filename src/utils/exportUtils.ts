@@ -41,6 +41,23 @@ export interface ColumnDefinition {
   width?: number;
 }
 
+export interface ExportReportSummaryCard {
+  label: string;
+  value: number | string;
+  scope?: string;
+}
+
+export interface ExportReportSection {
+  title: string;
+  sheetName: string;
+  subtitle?: string;
+  headers: string[];
+  rows: (string | number | Date | null | undefined)[][];
+  summaryRow?: (string | number | null | undefined)[];
+  currencyColIndices?: number[];
+  dateColIndices?: number[];
+}
+
 export interface ExportReportOptions {
   fileName: string;
   reportTitle: string;
@@ -52,6 +69,8 @@ export interface ExportReportOptions {
   summaryRow?: (string | number | null | undefined)[];
   currencyColIndices?: number[];
   dateColIndices?: number[];
+  sections?: ExportReportSection[];
+  summaryCards?: ExportReportSummaryCard[];
 }
 
 export interface WorkOrderSlipOptions {
@@ -298,111 +317,189 @@ export async function buildReportPdfDoc(options: ExportReportOptions): Promise<j
   doc.text(subText, 15, startY);
   startY += 6;
 
-  // 4. Build Table Body
-  // Detect currency columns by title if not passed
-  const detectedCurrencyCols = new Set<number>(currencyColIndices);
-  headers.forEach((h, idx) => {
-    const lower = h.toLowerCase();
-    if (
-      lower.includes('chi phí') ||
-      lower.includes('tiền') ||
-      lower.includes('đơn giá') ||
-      lower.includes('giá trị') ||
-      lower.includes('vnđ') ||
-      lower.includes('vnd')
-    ) {
-      detectedCurrencyCols.add(idx);
-    }
-  });
-
-  const formattedRows = rows.map((r) =>
-    r.map((cell, cIdx) => {
-      if (cell === null || cell === undefined || cell === '') return '-';
-      if (typeof cell === 'number' && detectedCurrencyCols.has(cIdx)) {
-        return formatVND(cell);
+  const renderPdfTableSection = (section: {
+    headers: string[];
+    rows: (string | number | Date | null | undefined)[][];
+    summaryRow?: (string | number | Date | null | undefined)[];
+    currencyColIndices?: number[];
+    emptyMessage?: string;
+  }) => {
+    const detectedCurrencyCols = new Set<number>(section.currencyColIndices || []);
+    section.headers.forEach((h, idx) => {
+      const lower = h.toLowerCase();
+      if (
+        lower.includes('chi phí') ||
+        lower.includes('tiền') ||
+        lower.includes('đơn giá') ||
+        lower.includes('giá trị') ||
+        lower.includes('vnđ') ||
+        lower.includes('vnd')
+      ) {
+        detectedCurrencyCols.add(idx);
       }
-      return String(cell);
-    })
-  );
-
-  const bodyData = [...formattedRows];
-  if (summaryRow && summaryRow.length > 0) {
-    const formattedSummary = summaryRow.map((cell, cIdx) => {
-      if (cell === null || cell === undefined || cell === '') return '';
-      if (typeof cell === 'number' && detectedCurrencyCols.has(cIdx)) {
-        return formatVND(cell);
-      }
-      return String(cell);
     });
-    bodyData.push(formattedSummary);
-  }
 
-  // 5. Define column styles for alignment
-  const colStyles: Record<number, any> = {};
-  headers.forEach((h, idx) => {
-    const lower = h.toLowerCase();
-    if (detectedCurrencyCols.has(idx)) {
-      colStyles[idx] = { halign: 'right', minCellWidth: 28 };
-    } else if (
-      lower.includes('mã') ||
-      lower.includes('ngày') ||
-      lower.includes('hạn') ||
-      lower.includes('ưu tiên') ||
-      lower.includes('trạng thái')
-    ) {
-      colStyles[idx] = { halign: 'center' };
+    const formattedRows = section.rows.map((r) =>
+      r.map((cell, cIdx) => {
+        if (cell === null || cell === undefined || cell === '') return '-';
+        if (typeof cell === 'number' && detectedCurrencyCols.has(cIdx)) {
+          return formatVND(cell);
+        }
+        return String(cell);
+      })
+    );
+
+    const hasSummary = Boolean(section.summaryRow && section.summaryRow.length > 0 && section.rows.length > 0);
+    const bodyData: any[] =
+      formattedRows.length > 0
+        ? [...formattedRows]
+        : section.emptyMessage
+        ? [
+            [
+              {
+                content: section.emptyMessage,
+                colSpan: Math.max(1, section.headers.length),
+                styles: {
+                  halign: 'center',
+                  fontStyle: 'italic',
+                  textColor: [100, 116, 139],
+                },
+              },
+            ],
+          ]
+        : [];
+
+    if (hasSummary && section.summaryRow) {
+      const formattedSummary = section.summaryRow.map((cell, cIdx) => {
+        if (cell === null || cell === undefined || cell === '') return '';
+        if (typeof cell === 'number' && detectedCurrencyCols.has(cIdx)) {
+          return formatVND(cell);
+        }
+        return String(cell);
+      });
+      bodyData.push(formattedSummary);
     }
-  });
 
-  // 6. AutoTable Render with Be Vietnam Pro font everywhere
-  autoTable(doc, {
-    startY,
-    head: [headers],
-    body: bodyData,
-    theme: 'grid',
-    showHead: 'everyPage',
-    rowPageBreak: 'avoid',
-    margin: { top: 15, left: 15, right: 15, bottom: 15 },
-    styles: {
-      font: 'BeVietnamPro',
-      fontStyle: 'normal',
-      fontSize: 8,
-      cellPadding: 2.2,
-      textColor: [30, 41, 59],
-      lineColor: [226, 232, 240],
-      lineWidth: 0.1,
-      overflow: 'linebreak',
-    },
-    headStyles: {
-      font: 'BeVietnamPro',
-      fontStyle: 'bold',
-      fillColor: [37, 99, 235],
-      textColor: [255, 255, 255],
-      halign: 'center',
-      valign: 'middle',
-    },
-    bodyStyles: {
-      font: 'BeVietnamPro',
-      fontStyle: 'normal',
-      valign: 'middle',
-    },
-    footStyles: {
-      font: 'BeVietnamPro',
-      fontStyle: 'bold',
-    },
-    columnStyles: colStyles,
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
-    },
-    didParseCell: (data) => {
-      if (summaryRow && data.section === 'body' && data.row.index === bodyData.length - 1) {
-        data.cell.styles.font = 'BeVietnamPro';
-        data.cell.styles.fontStyle = 'bold';
-        data.cell.styles.fillColor = [241, 245, 249];
-        data.cell.styles.textColor = [15, 23, 42];
+    const colStyles: Record<number, any> = {};
+    section.headers.forEach((h, idx) => {
+      const lower = h.toLowerCase();
+      if (detectedCurrencyCols.has(idx)) {
+        colStyles[idx] = { halign: 'right', minCellWidth: 28 };
+      } else if (
+        lower.includes('mã') ||
+        lower.includes('ngày') ||
+        lower.includes('hạn') ||
+        lower.includes('ưu tiên') ||
+        lower.includes('trạng thái') ||
+        lower.includes('quá hạn')
+      ) {
+        colStyles[idx] = { halign: 'center' };
       }
-    },
-  });
+    });
+
+    autoTable(doc, {
+      startY,
+      head: [section.headers],
+      body: bodyData,
+      theme: 'grid',
+      showHead: 'everyPage',
+      rowPageBreak: 'avoid',
+      margin: { top: 15, left: 15, right: 15, bottom: 15 },
+      styles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'normal',
+        fontSize: 8,
+        cellPadding: 2.2,
+        textColor: [30, 41, 59],
+        lineColor: [226, 232, 240],
+        lineWidth: 0.1,
+        overflow: 'linebreak',
+      },
+      headStyles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'bold',
+        fillColor: [37, 99, 235],
+        textColor: [255, 255, 255],
+        halign: 'center',
+        valign: 'middle',
+      },
+      bodyStyles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'normal',
+        valign: 'middle',
+      },
+      footStyles: {
+        font: 'BeVietnamPro',
+        fontStyle: 'bold',
+      },
+      columnStyles: colStyles,
+      alternateRowStyles: {
+        fillColor: [248, 250, 252],
+      },
+      didParseCell: (data) => {
+        if (hasSummary && data.section === 'body' && data.row.index === bodyData.length - 1) {
+          data.cell.styles.font = 'BeVietnamPro';
+          data.cell.styles.fontStyle = 'bold';
+          data.cell.styles.fillColor = [241, 245, 249];
+          data.cell.styles.textColor = [15, 23, 42];
+        }
+      },
+    });
+
+    startY = ((doc as any).lastAutoTable?.finalY ?? startY) + 7;
+  };
+
+  // 4. Multi-section vs Single-table Rendering
+  if (options.sections && options.sections.length > 0) {
+    if (options.summaryCards && options.summaryCards.length > 0) {
+      doc.setFont('BeVietnamPro', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(15, 23, 42);
+      doc.text('1. TỔNG QUAN HIỆN TẠI (Không phụ thuộc bộ lọc thời gian)', 15, startY);
+      startY += 4;
+
+      renderPdfTableSection({
+        headers: ['Chỉ tiêu', 'Số lượng', 'Phạm vi'],
+        rows: options.summaryCards.map((c) => [c.label, c.value, c.scope || 'Hiện tại']),
+      });
+    }
+
+    for (const sec of options.sections) {
+      if (startY > pageHeight - 36) {
+        doc.addPage();
+        startY = 15;
+      }
+
+      doc.setFont('BeVietnamPro', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(15, 23, 42);
+      doc.text(sec.title, 15, startY);
+      startY += 4;
+
+      if (sec.subtitle) {
+        doc.setFont('BeVietnamPro', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(100, 116, 139);
+        doc.text(sec.subtitle, 15, startY);
+        startY += 4;
+      }
+
+      renderPdfTableSection({
+        headers: sec.headers,
+        rows: sec.rows,
+        summaryRow: sec.summaryRow,
+        currencyColIndices: sec.currencyColIndices,
+        emptyMessage: 'Không có dữ liệu trong khoảng thời gian này',
+      });
+    }
+  } else {
+    renderPdfTableSection({
+      headers,
+      rows,
+      summaryRow,
+      currencyColIndices,
+    });
+  }
 
   // 7. Post-process Page Numbers "Trang x / y" across all pages
   const totalPages = doc.getNumberOfPages();
@@ -441,24 +538,51 @@ export async function generateReportPdfBlob(options: ExportReportOptions): Promi
  * - Real SUM formula for totals
  * - Landscape A4 print setup
  */
-export async function exportToExcel(options: ExportReportOptions): Promise<void> {
+function sanitizeExcelSheetName(raw: string, usedNames: Set<string>): string {
+  const cleaned = (raw || 'Sheet')
+    .replace(/[\\/?*[\]:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let base = cleaned.slice(0, 31) || 'Sheet';
+  let candidate = base;
+  let suffix = 2;
+  while (usedNames.has(candidate)) {
+    const tag = ` (${suffix})`;
+    candidate = `${base.slice(0, 31 - tag.length)}${tag}`;
+    suffix++;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+function appendReportWorksheet(
+  workbook: ExcelJS.Workbook,
+  worksheetName: string,
+  params: {
+    titleText: string;
+    periodText: string;
+    exportedAtText: string;
+    headers: string[];
+    rows: (string | number | Date | null | undefined)[][];
+    summaryRow?: (string | number | null | undefined)[];
+    currencyColIndices?: number[];
+    dateColIndices?: number[];
+    emptyMessage?: string;
+  }
+): void {
   const {
-    fileName,
-    reportTitle,
-    startDate,
-    endDate,
+    titleText,
+    periodText,
+    exportedAtText,
     headers,
     rows,
     summaryRow,
     currencyColIndices = [],
     dateColIndices = [],
-  } = options;
+    emptyMessage,
+  } = params;
 
-  const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'Hệ thống Quản lý Kỹ thuật & Bảo trì';
-  workbook.created = new Date();
-
-  const worksheet = workbook.addWorksheet('Báo cáo', {
+  const worksheet = workbook.addWorksheet(worksheetName, {
     pageSetup: {
       paperSize: 9, // A4
       orientation: 'landscape',
@@ -470,20 +594,16 @@ export async function exportToExcel(options: ExportReportOptions): Promise<void>
   });
 
   // 1. Report Title (Row 1)
-  const titleRow = worksheet.addRow([reportTitle.toUpperCase()]);
+  const titleRow = worksheet.addRow([titleText]);
   titleRow.font = { name: 'Arial', size: 14, bold: true, color: { argb: 'FF0F172A' } };
   titleRow.height = 24;
 
   // 2. Subtitle: Period (Row 2)
-  const periodText =
-    startDate && endDate
-      ? `Khoảng thời gian: ${formatDate(startDate)} đến ${formatDate(endDate)}`
-      : 'Khoảng thời gian: Toàn bộ dữ liệu';
   const periodRow = worksheet.addRow([periodText]);
   periodRow.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF64748B' } };
 
   // 3. Subtitle: Export Time (Row 3)
-  const timeRow = worksheet.addRow([`Xuất lúc: ${formatDateTime(new Date())}`]);
+  const timeRow = worksheet.addRow([exportedAtText]);
   timeRow.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF64748B' } };
 
   // 4. Blank row (Row 4)
@@ -503,10 +623,12 @@ export async function exportToExcel(options: ExportReportOptions): Promise<void>
 
   // Freeze Header Row & Autofilter
   worksheet.views = [{ state: 'frozen', ySplit: headerRowNumber }];
-  worksheet.autoFilter = {
-    from: { row: headerRowNumber, column: 1 },
-    to: { row: headerRowNumber, column: headers.length },
-  };
+  if (rows.length > 0 && headers.length > 0) {
+    worksheet.autoFilter = {
+      from: { row: headerRowNumber, column: 1 },
+      to: { row: headerRowNumber, column: headers.length },
+    };
+  }
   worksheet.pageSetup.printTitlesRow = `${headerRowNumber}:${headerRowNumber}`;
 
   // Detect currency and date columns
@@ -536,64 +658,77 @@ export async function exportToExcel(options: ExportReportOptions): Promise<void>
     right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
   };
 
-  // 6. Data Rows
+  // 6. Data Rows or Empty Row
   const startDataRow = 6;
-  rows.forEach((row) => {
-    const dataRowValues = row.map((cell, cIdx) => {
-      if (cell === null || cell === undefined || cell === '') return '-';
+  if (rows.length === 0 && emptyMessage) {
+    const emptyRow = worksheet.addRow([emptyMessage]);
+    emptyRow.height = 24;
+    if (headers.length > 1) {
+      worksheet.mergeCells(startDataRow, 1, startDataRow, headers.length);
+    }
+    const cell = emptyRow.getCell(1);
+    cell.font = { name: 'Arial', size: 11, italic: true, color: { argb: 'FF64748B' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center' };
+    cell.border = thinBorder;
+  } else {
+    rows.forEach((row) => {
+      const dataRowValues = row.map((cell, cIdx) => {
+        if (cell === null || cell === undefined || cell === '') return '-';
 
-      // Parse numerical currency
-      if (currencyCols.has(cIdx)) {
-        if (typeof cell === 'number') return cell;
-        if (typeof cell === 'string') {
-          const num = parseFloat(cell.replace(/[^\d.-]/g, ''));
-          return isNaN(num) ? cell : num;
+        // Parse numerical currency
+        if (currencyCols.has(cIdx)) {
+          if (typeof cell === 'number') return cell;
+          if (typeof cell === 'string') {
+            const num = parseFloat(cell.replace(/[^\d.-]/g, ''));
+            return isNaN(num) ? cell : num;
+          }
         }
-      }
 
-      // Format date if needed
-      if (dateCols.has(cIdx)) {
-        if (cell instanceof Date) return cell;
-        if (typeof cell === 'string' && /^\d{4}-\d{2}-\d{2}/.test(cell)) {
-          return formatDate(cell);
+        // Format date if needed
+        if (dateCols.has(cIdx)) {
+          if (cell instanceof Date) return cell;
+          if (typeof cell === 'string' && /^\d{4}-\d{2}-\d{2}/.test(cell)) {
+            return formatDate(cell);
+          }
         }
-      }
-      return cell;
+        return cell;
+      });
+
+      const addedRow = worksheet.addRow(dataRowValues);
+      addedRow.height = 22;
+
+      addedRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+        const cIdx = colNumber - 1;
+        cell.font = { name: 'Arial', size: 11, color: { argb: 'FF0F172A' } };
+        cell.border = thinBorder;
+
+        if (currencyCols.has(cIdx) && typeof cell.value === 'number') {
+          cell.numFmt = '#,##0 "₫"';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        } else if (cell.value instanceof Date) {
+          cell.numFmt = 'dd/mm/yyyy';
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if (cell.value === '-') {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else {
+          const header = headers[cIdx]?.toLowerCase() || '';
+          const isCentered =
+            header.includes('mã') ||
+            header.includes('ngày') ||
+            header.includes('hạn') ||
+            header.includes('ưu tiên') ||
+            header.includes('trạng thái') ||
+            header.includes('quá hạn');
+
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: isCentered ? 'center' : 'left',
+            wrapText: true,
+          };
+        }
+      });
     });
-
-    const addedRow = worksheet.addRow(dataRowValues);
-    addedRow.height = 22;
-
-    addedRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-      const cIdx = colNumber - 1;
-      cell.font = { name: 'Arial', size: 11, color: { argb: 'FF0F172A' } };
-      cell.border = thinBorder;
-
-      if (currencyCols.has(cIdx) && typeof cell.value === 'number') {
-        cell.numFmt = '#,##0 "₫"';
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-      } else if (cell.value instanceof Date) {
-        cell.numFmt = 'dd/mm/yyyy';
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else if (cell.value === '-') {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else {
-        const header = headers[cIdx]?.toLowerCase() || '';
-        const isCentered =
-          header.includes('mã') ||
-          header.includes('ngày') ||
-          header.includes('hạn') ||
-          header.includes('ưu tiên') ||
-          header.includes('trạng thái');
-
-        cell.alignment = {
-          vertical: 'middle',
-          horizontal: isCentered ? 'center' : 'left',
-          wrapText: true,
-        };
-      }
-    });
-  });
+  }
 
   const endDataRow = startDataRow + rows.length - 1;
 
@@ -635,9 +770,11 @@ export async function exportToExcel(options: ExportReportOptions): Promise<void>
   }
 
   // 8. Auto calculate column widths (capped at 50 chars)
-  worksheet.columns.forEach((column) => {
-    let maxLength = 0;
-    column.eachCell?.({ includeEmpty: true }, (cell) => {
+  worksheet.columns.forEach((column, colIdx) => {
+    let maxLength = (headers[colIdx] || '').length;
+    column.eachCell?.({ includeEmpty: true }, (cell, rowNumber) => {
+      if (rowNumber < headerRowNumber) return;
+      if (rows.length === 0 && rowNumber === startDataRow) return;
       let cellLen = 0;
       if (cell.value) {
         if (typeof cell.value === 'object' && 'formula' in cell.value) {
@@ -648,10 +785,76 @@ export async function exportToExcel(options: ExportReportOptions): Promise<void>
       }
       maxLength = Math.max(maxLength, cellLen);
     });
-    column.width = Math.min(Math.max(maxLength + 3, 13), 50);
+    column.width = Math.min(Math.max(maxLength + 4, 14), 50);
   });
+}
 
-  // 9. Write buffer and download / share file
+export async function exportToExcel(options: ExportReportOptions): Promise<void> {
+  const {
+    fileName,
+    reportTitle,
+    startDate,
+    endDate,
+    headers,
+    rows,
+    summaryRow,
+    currencyColIndices = [],
+    dateColIndices = [],
+    sections,
+    summaryCards,
+  } = options;
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Hệ thống Quản lý Kỹ thuật & Bảo trì';
+  workbook.created = new Date();
+
+  const periodText =
+    startDate && endDate
+      ? `Khoảng thời gian: ${formatDate(startDate)} đến ${formatDate(endDate)}`
+      : 'Khoảng thời gian: Toàn bộ dữ liệu';
+  const exportedAtText = `Xuất lúc: ${formatDateTime(new Date())}`;
+
+  if (sections && sections.length > 0) {
+    const usedSheetNames = new Set<string>();
+
+    if (summaryCards && summaryCards.length > 0) {
+      appendReportWorksheet(workbook, sanitizeExcelSheetName('Tổng quan', usedSheetNames), {
+        titleText: `${reportTitle.toUpperCase()} — TỔNG QUAN HIỆN TẠI`,
+        periodText: 'Phạm vi: Số liệu hiện tại (không phụ thuộc bộ lọc thời gian)',
+        exportedAtText,
+        headers: ['Chỉ tiêu', 'Số lượng', 'Phạm vi'],
+        rows: summaryCards.map((c) => [c.label, c.value, c.scope || 'Hiện tại']),
+      });
+    }
+
+    sections.forEach((sec) => {
+      const sheetName = sanitizeExcelSheetName(sec.sheetName, usedSheetNames);
+      appendReportWorksheet(workbook, sheetName, {
+        titleText: sec.title.toUpperCase(),
+        periodText: sec.subtitle || periodText,
+        exportedAtText,
+        headers: sec.headers,
+        rows: sec.rows,
+        summaryRow: sec.summaryRow,
+        currencyColIndices: sec.currencyColIndices,
+        dateColIndices: sec.dateColIndices,
+        emptyMessage: 'Không có dữ liệu trong khoảng thời gian này',
+      });
+    });
+  } else {
+    appendReportWorksheet(workbook, 'Báo cáo', {
+      titleText: reportTitle.toUpperCase(),
+      periodText,
+      exportedAtText,
+      headers,
+      rows,
+      summaryRow,
+      currencyColIndices,
+      dateColIndices,
+    });
+  }
+
+  // Write buffer and download / share file
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -922,6 +1125,14 @@ export async function buildWorkOrderSlipPdfDoc(options: WorkOrderSlipOptions): P
         { content: 'Tiêu đề công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: workOrder.title, colSpan: 3 },
       ],
+      ...(workOrder.orderType === 'planned_repair'
+        ? [
+            [
+              { content: 'Phân loại công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
+              { content: 'Sửa chữa thường (Có kế hoạch)', colSpan: 3 },
+            ],
+          ]
+        : []),
       [
         { content: 'Mã công việc:', styles: { fontStyle: 'bold', fillColor: [248, 250, 252] } },
         { content: workOrder.code },

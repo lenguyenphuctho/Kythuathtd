@@ -29,7 +29,13 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
-import { getTodayHoChiMinh, getWorkOrderDueYmd, isWorkOrderOverdue } from '../../utils/maintenanceUtils';
+import {
+  getTodayHoChiMinh,
+  getWorkOrderDueYmd,
+  isWorkOrderOverdue,
+  isScheduledJob,
+  formatYmdDdMm,
+} from '../../utils/maintenanceUtils';
 import { PWAInstallBanner } from '../common/PWAInstallBanner';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
@@ -64,10 +70,10 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   
   // Persistent filter state across navigations
-  const [taskFilter, setTaskFilter] = useState<'today' | 'overdue' | 'new' | 'completed' | 'all'>(() => {
+  const [taskFilter, setTaskFilter] = useState<'today' | 'overdue' | 'new' | 'upcoming' | 'completed' | 'all'>(() => {
     if (typeof window !== 'undefined') {
       const saved = sessionStorage.getItem('tech_task_filter');
-      if (saved && ['today', 'overdue', 'new', 'completed', 'all'].includes(saved)) {
+      if (saved && ['today', 'overdue', 'new', 'upcoming', 'completed', 'all'].includes(saved)) {
         return saved as any;
       }
     }
@@ -98,7 +104,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
     onOpenWorkOrder(wo, readOnly);
   };
 
-  const handleUpdateFilter = (newFilter: 'today' | 'overdue' | 'new' | 'completed' | 'all') => {
+  const handleUpdateFilter = (newFilter: 'today' | 'overdue' | 'new' | 'upcoming' | 'completed' | 'all') => {
     setTaskFilter(newFilter);
     if (typeof window !== 'undefined') {
       sessionStorage.setItem('tech_task_filter', newFilter);
@@ -124,13 +130,23 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
   const todayStr = getTodayHoChiMinh();
 
   // 1. My assigned work orders (single, multiple or team) — exclude store-only & stopped statuses
-  const myWorkOrders = useMemo(() => {
+  const allMyAssignedWorkOrders = useMemo(() => {
     return workOrders.filter(
       (w) => !isStoreNonTechStatus(w.status) && isWorkOrderAssignedTo(w, userProfile?.uid)
     );
   }, [workOrders, userProfile?.uid]);
 
-  // 1b. Unacknowledged tasks assigned to this technician (Requirement 2)
+  // 1a. Active/normal work orders (loại trừ việc hẹn trước khỏi danh sách mặc định)
+  const myWorkOrders = useMemo(() => {
+    return allMyAssignedWorkOrders.filter((w) => !isScheduledJob(w, todayStr));
+  }, [allMyAssignedWorkOrders, todayStr]);
+
+  // 1a-scheduled. Việc hẹn trước sắp tới được giao cho KTV
+  const upcomingScheduledTasks = useMemo(() => {
+    return allMyAssignedWorkOrders.filter((w) => isScheduledJob(w, todayStr));
+  }, [allMyAssignedWorkOrders, todayStr]);
+
+  // 1b. Unacknowledged tasks assigned to this technician (Requirement 2, loại trừ việc hẹn trước)
   const unacknowledgedTasks = useMemo(() => {
     return myWorkOrders.filter(
       (w) => w.acknowledged === false && !isWorkOrderCompleted(w)
@@ -172,12 +188,12 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
     }
   };
 
-  // 2. Overdue tasks (dueDate < today, excluding Chờ duyệt & Hoàn thành/Đã đóng)
+  // 2. Overdue tasks (dueDate < today, excluding Chờ duyệt, Hẹn trước & Hoàn thành/Đã đóng)
   const overdueTasks = useMemo(() => {
     return myWorkOrders.filter((w) => isWorkOrderOverdue(w, todayStr));
   }, [myWorkOrders, todayStr]);
 
-  // 3. Newly assigned tasks (status === 'Đã duyệt' or 'Mới')
+  // 3. Newly assigned tasks (status === 'Đã duyệt' or 'Mới', excluding scheduled)
   const newlyAssignedTasks = useMemo(() => {
     return myWorkOrders.filter((w) => w.status === 'Đã duyệt' || w.status === 'Mới');
   }, [myWorkOrders]);
@@ -281,6 +297,8 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
       list = overdueTasks;
     } else if (taskFilter === 'new') {
       list = newlyAssignedTasks;
+    } else if (taskFilter === 'upcoming') {
+      list = upcomingScheduledTasks;
     } else if (taskFilter === 'completed') {
       list = allCompletedTasks;
     } else if (taskFilter === 'today') {
@@ -301,6 +319,10 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
       );
     }
 
+    if (taskFilter === 'upcoming') {
+      return [...list].sort((a, b) => (a.startDate || '').localeCompare(b.startDate || ''));
+    }
+
     // Sort: Overdue first, then newly assigned, then by createdAt
     return [...list].sort((a, b) => {
       const aOverdue = isWorkOrderOverdue(a, todayStr);
@@ -309,7 +331,7 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
       if (!aOverdue && bOverdue) return 1;
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
-  }, [myWorkOrders, overdueTasks, newlyAssignedTasks, allCompletedTasks, taskFilter, searchTerm, todayStr]);
+  }, [myWorkOrders, overdueTasks, newlyAssignedTasks, upcomingScheduledTasks, allCompletedTasks, taskFilter, searchTerm, todayStr]);
 
   return (
     <div className="space-y-4 px-3 sm:px-4 py-3 max-w-xl mx-auto pb-24">
@@ -670,6 +692,18 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
 
           <button
             type="button"
+            onClick={() => handleUpdateFilter('upcoming')}
+            className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-all touch-manipulation cursor-pointer ${
+              taskFilter === 'upcoming'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'
+            }`}
+          >
+            Sắp tới ({upcomingScheduledTasks.length})
+          </button>
+
+          <button
+            type="button"
             onClick={() => handleUpdateFilter('completed')}
             className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold whitespace-nowrap transition-all touch-manipulation cursor-pointer ${
               taskFilter === 'completed'
@@ -710,8 +744,9 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
           <div className="space-y-2.5">
             {displayedTasks.map((wo) => {
               const isCompleted = isWorkOrderCompleted(wo);
+              const isScheduled = isScheduledJob(wo, todayStr);
               const isOverdue = isWorkOrderOverdue(wo, todayStr);
-              const isNew = wo.status === 'Đã duyệt' || wo.status === 'Mới';
+              const isNew = !isScheduled && (wo.status === 'Đã duyệt' || wo.status === 'Mới');
 
               return (
                 <div
@@ -720,6 +755,8 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
                   className={`p-4 rounded-3xl border transition-all active:scale-[0.98] cursor-pointer touch-manipulation shadow-2xs space-y-2.5 ${
                     isOverdue
                       ? 'bg-rose-50/50 border-rose-300 ring-1 ring-rose-200'
+                      : isScheduled
+                      ? 'bg-sky-50/40 border-sky-200'
                       : isNew
                       ? 'bg-amber-50/40 border-amber-300'
                       : isCompleted
@@ -735,6 +772,11 @@ export const TechnicianMobileHome: React.FC<TechnicianMobileHomeProps> = ({
                         </span>
                         <PriorityBadge priority={wo.priority} />
                         <AcknowledgmentBadge workOrder={wo} />
+                        {isScheduled && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                            Hẹn trước · bắt đầu {formatYmdDdMm(wo.startDate)}
+                          </span>
+                        )}
                         {wo.selfCreated && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
                             KTV tự tạo

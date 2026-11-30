@@ -18,6 +18,7 @@ export type AdminQueueKey =
   | 'unassigned'
   | 'unacknowledged'
   | 'overdue'
+  | 'scheduled'
   | 'done';
 
 export type AdminOrderTypeKey = 'repair' | 'maintenance' | 'safety';
@@ -300,13 +301,14 @@ export const AdminWorkOrderFilterBar: React.FC<AdminWorkOrderFilterBarProps> = (
   const secondaryFilterCount = countActiveAdminSecondaryFilters(filters);
   const isDirty = hasAnyNonDefaultAdminFilter(filters);
 
-  const queues: { key: AdminQueueKey; label: string; alertTone?: boolean }[] = [
+  const queues: { key: AdminQueueKey; label: string; alertTone?: boolean; scheduledTone?: boolean }[] = [
     { key: 'open', label: 'Đang mở' },
     { key: 'my_approval', label: 'Cần tôi nghiệm thu' },
     { key: 'pending_cht', label: getWorkOrderStatusLabel('Chờ CHT xác nhận') },
     { key: 'unassigned', label: 'Chưa giao' },
     { key: 'unacknowledged', label: 'Chưa nhận' },
     { key: 'overdue', label: 'Quá hạn', alertTone: true },
+    { key: 'scheduled', label: 'Hẹn trước', scheduledTone: true },
     { key: 'done', label: 'Đã xong' },
   ];
 
@@ -397,6 +399,7 @@ export const AdminWorkOrderFilterBar: React.FC<AdminWorkOrderFilterBarProps> = (
             const isSelected = filters.queue === q.key;
             const count = queueCounts[q.key] ?? 0;
             const isAlert = Boolean(q.alertTone && count > 0);
+            const isScheduledQueue = Boolean(q.scheduledTone && count > 0);
             return (
               <button
                 key={q.key}
@@ -406,9 +409,13 @@ export const AdminWorkOrderFilterBar: React.FC<AdminWorkOrderFilterBarProps> = (
                   isSelected
                     ? isAlert
                       ? 'bg-rose-600 text-white shadow-xs'
+                      : q.scheduledTone
+                      ? 'bg-sky-600 text-white shadow-xs'
                       : 'bg-blue-600 text-white shadow-xs'
                     : isAlert
                     ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                    : isScheduledQueue
+                    ? 'bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100'
                     : 'bg-slate-100/90 text-slate-700 border border-slate-200/70 hover:bg-slate-200/70'
                 }`}
               >
@@ -419,6 +426,8 @@ export const AdminWorkOrderFilterBar: React.FC<AdminWorkOrderFilterBarProps> = (
                       ? 'bg-white/20 text-white'
                       : isAlert
                       ? 'bg-rose-200/80 text-rose-800'
+                      : isScheduledQueue
+                      ? 'bg-sky-100 text-sky-800 border border-sky-200/80'
                       : 'bg-white text-slate-700 border border-slate-200/80'
                   }`}
                 >
@@ -428,6 +437,13 @@ export const AdminWorkOrderFilterBar: React.FC<AdminWorkOrderFilterBarProps> = (
             );
           })}
         </div>
+
+        {filters.queue === 'scheduled' && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-[11px] font-medium text-sky-800">
+            <Calendar className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+            <span>Thông báo hẹn trước được gửi khi quản trị mở ứng dụng vào ngày bắt đầu.</span>
+          </div>
+        )}
 
         {/* 3. BỘ LỌC (DESKTOP >= md): lưới auto-fit tự xuống dòng nằm gọn trong khung + hàng riêng bên dưới cho Sắp xếp & Xóa lọc */}
         <div className="hidden md:block pt-2.5 border-t border-slate-100 space-y-2.5">

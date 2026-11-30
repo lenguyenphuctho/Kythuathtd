@@ -20,6 +20,7 @@ import {
   getTodayHoChiMinh,
   getWorkOrderDueYmd,
   isWorkOrderOverdue,
+  isScheduledJob,
 } from './maintenanceUtils';
 
 /**
@@ -467,8 +468,13 @@ export function isPeriodicMaintenanceOrder(wo?: WorkOrder | null): boolean {
  * việc con tạo từ hạng mục không đạt <mã>_item<n> vẫn được tính).
  * Dùng chung giữa số badge trên menu "Quản lý công việc" và dòng "x việc" cạnh tiêu đề trang.
  */
-export function countStandardWorkOrders(workOrders: WorkOrder[]): number {
-  return workOrders.filter((wo) => !isPeriodicMaintenanceOrder(wo)).length;
+export function countStandardWorkOrders(
+  workOrders: WorkOrder[],
+  todayHcm: string = getTodayHoChiMinh()
+): number {
+  return workOrders.filter(
+    (wo) => !isPeriodicMaintenanceOrder(wo) && !isScheduledJob(wo, todayHcm)
+  ).length;
 }
 
 /**

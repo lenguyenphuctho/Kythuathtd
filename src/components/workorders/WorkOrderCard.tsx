@@ -12,7 +12,7 @@ import {
 } from '../../types';
 import { PriorityBadge, StatusBadge, AcknowledgmentBadge, NewOrderStageBadge } from '../common/Badge';
 import { formatDateOnly, formatRelativeTime } from '../../utils/formatters';
-import { isWorkOrderOverdue } from '../../utils/maintenanceUtils';
+import { isWorkOrderOverdue, isScheduledJob, formatYmdDdMm } from '../../utils/maintenanceUtils';
 import { getUnifiedChecklistBadgeInfo } from '../../utils/checklistUtils';
 import { MapPin, Cpu, Clock, User, AlertCircle, AlertTriangle, FileText, Wrench, Store, Users, Building, CheckSquare } from 'lucide-react';
 
@@ -36,6 +36,7 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
   onClick,
 }) => {
   const isOverdue = isWorkOrderOverdue(workOrder);
+  const isScheduled = isScheduledJob(workOrder);
 
   const origin = getWorkOrderOrigin(workOrder);
   const displayUsers = allUsers && allUsers.length > 0 ? allUsers : technicians;
@@ -47,7 +48,11 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
     <div
       onClick={onClick}
       className={`relative bg-white rounded-2xl p-4 sm:p-5 border transition-all duration-200 hover:shadow-md active:scale-[0.99] cursor-pointer touch-manipulation ${
-        isOverdue ? 'border-rose-300 ring-1 ring-rose-200' : 'border-slate-200 hover:border-blue-300'
+        isOverdue
+          ? 'border-rose-300 ring-1 ring-rose-200'
+          : isScheduled
+          ? 'border-sky-200 bg-sky-50/20 hover:border-sky-300'
+          : 'border-slate-200 hover:border-blue-300'
       }`}
     >
       {/* Top Header: Code, Origin Badge, Priority & Status */}
@@ -72,6 +77,17 @@ export const WorkOrderCard: React.FC<WorkOrderCardProps> = ({
             </span>
           )}
           <PriorityBadge priority={workOrder.priority} />
+          {workOrder.orderType === 'planned_repair' && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 border border-teal-200">
+              <span>Sửa chữa thường (Có kế hoạch)</span>
+            </span>
+          )}
+          {isScheduled && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
+              <Clock className="w-3 h-3" />
+              <span>Hẹn trước · bắt đầu {formatYmdDdMm(workOrder.startDate)}</span>
+            </span>
+          )}
           {checklistBadge.isTemplate && checklistBadge.totalCount > 0 && (
             <span
               className={`inline-flex items-center gap-1 text-[11px] font-mono font-bold px-2 py-0.5 rounded-md border ${

@@ -61,7 +61,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
   // Search and filter for "Đã hoàn thành" tab
   const [completedSearch, setCompletedSearch] = useState('');
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'repair' | 'maintenance' | 'self_created' | 'other'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'repair' | 'planned_repair' | 'maintenance' | 'self_created' | 'other'>('all');
 
   const todayStr = getTodayHoChiMinh();
 
@@ -150,12 +150,20 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
     // Type filter
     if (typeFilter === 'repair') {
       list = list.filter((w) => w.orderType === 'repair' && !w.selfCreated);
+    } else if (typeFilter === 'planned_repair') {
+      list = list.filter((w) => w.orderType === 'planned_repair' && !w.selfCreated);
     } else if (typeFilter === 'maintenance') {
       list = list.filter((w) => w.orderType === 'maintenance' || Boolean(w.planId));
     } else if (typeFilter === 'self_created') {
       list = list.filter((w) => w.selfCreated === true);
     } else if (typeFilter === 'other') {
-      list = list.filter((w) => w.orderType !== 'repair' && w.orderType !== 'maintenance' && !w.selfCreated);
+      list = list.filter(
+        (w) =>
+          w.orderType !== 'repair' &&
+          w.orderType !== 'planned_repair' &&
+          w.orderType !== 'maintenance' &&
+          !w.selfCreated
+      );
     }
 
     // Sort newest first
@@ -447,6 +455,7 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                 <option value="all">Tất cả loại việc</option>
                 <option value="maintenance">Bảo dưỡng &amp; An toàn</option>
                 <option value="repair">Sửa chữa đột xuất</option>
+                <option value="planned_repair">Sửa chữa thường (Có kế hoạch)</option>
                 <option value="self_created">KTV tự tạo</option>
                 <option value="other">Loại khác</option>
               </select>
@@ -492,6 +501,11 @@ export const TechnicianMaintenanceView: React.FC<TechnicianMaintenanceViewProps>
                           {(wo.planType === 'maintenance' || (wo.orderType === 'maintenance' && wo.planId && !wo.planType)) && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
                               <CalendarCheck className="w-3 h-3" /> Bảo dưỡng
+                            </span>
+                          )}
+                          {wo.orderType === 'planned_repair' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-50 text-teal-700 border border-teal-200">
+                              Sửa chữa thường (Có kế hoạch)
                             </span>
                           )}
                           {completedClStats.isTemplate && completedClStats.totalCount > 0 && (

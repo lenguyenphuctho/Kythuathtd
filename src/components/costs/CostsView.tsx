@@ -41,6 +41,7 @@ import {
   LocationItem,
 } from '../../types';
 import { formatCurrency, formatDateOnly } from '../../utils/formatters';
+import { getJobStartDate, toHoChiMinhYmdFromRaw } from '../../utils/maintenanceUtils';
 import { CostModal } from './CostModal';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { deleteDoc, doc } from 'firebase/firestore';
@@ -199,7 +200,7 @@ export const CostsView: React.FC<CostsViewProps> = ({
   // Filter completed work orders with costs in period
   const completedWorkOrders = useMemo(() => {
     return workOrders.filter((wo) => {
-      const orderDate = (wo.completedAt || wo.createdAt).split('T')[0];
+      const orderDate = (wo.completedAt ? toHoChiMinhYmdFromRaw(wo.completedAt) : '') || getJobStartDate(wo);
       if (orderDate < startDate || orderDate > endDate) return false;
       if (selectedEquipmentId !== 'all' && wo.equipmentId !== selectedEquipmentId) return false;
       if (selectedLocationId !== 'all' && wo.locationId !== selectedLocationId) return false;
@@ -227,7 +228,7 @@ export const CostsView: React.FC<CostsViewProps> = ({
 
   const prevCompletedWorkOrders = useMemo(() => {
     return workOrders.filter((wo) => {
-      const orderDate = (wo.completedAt || wo.createdAt).split('T')[0];
+      const orderDate = (wo.completedAt ? toHoChiMinhYmdFromRaw(wo.completedAt) : '') || getJobStartDate(wo);
       if (orderDate < prevStartDate || orderDate > prevEndDate) return false;
       const matCost = materialsByOrder.get(wo.id) || 0;
       return matCost + (wo.laborCost || 0) + (wo.externalCost || 0) > 0;
@@ -422,7 +423,12 @@ export const CostsView: React.FC<CostsViewProps> = ({
         title: wo.title,
         code: wo.code,
         category: 'thue_ngoai',
-        categoryLabel: wo.orderType === 'maintenance' ? 'Bảo dưỡng định kỳ' : 'Sửa chữa sự cố',
+        categoryLabel:
+          wo.orderType === 'maintenance'
+            ? 'Bảo dưỡng định kỳ'
+            : wo.orderType === 'planned_repair'
+            ? 'Sửa chữa thường (Có kế hoạch)'
+            : 'Sửa chữa sự cố',
         equipmentId: wo.equipmentId,
         equipmentName: eq?.name,
         equipmentCode: eq?.code,

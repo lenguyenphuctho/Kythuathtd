@@ -634,6 +634,12 @@ function getEventLabel(event: string): string {
       return 'KTV nộp phiếu kiểm kê đồ nghề';
     case 'toolkit_check_rework':
       return 'Yêu cầu làm lại kiểm kê đồ nghề';
+    case 'csvc_project_assigned':
+      return 'Phân công dự án CSVC';
+    case 'csvc_milestone_completed':
+      return 'Hoàn thành mốc dự án CSVC';
+    case 'scheduled_job_started':
+      return 'Việc hẹn trước bắt đầu hôm nay';
     default:
       return event;
   }
@@ -667,13 +673,18 @@ app.post('/api/push', async (req: Request, res: Response) => {
     const isToolKitCheckOpened = event === 'toolkit_check_opened';
     const isToolKitCheckSubmitted = event === 'toolkit_check_submitted';
     const isToolKitCheckRework = event === 'toolkit_check_rework';
+    const isCsvcProjectAssigned = event === 'csvc_project_assigned';
+    const isCsvcMilestoneCompleted = event === 'csvc_milestone_completed';
+    const isScheduledJobStarted = event === 'scheduled_job_started';
     const isNonWorkOrderEvent =
       isMachineIssueEvent ||
       isToolKitReportCreated ||
       isToolKitReportHandled ||
       isToolKitCheckOpened ||
       isToolKitCheckSubmitted ||
-      isToolKitCheckRework;
+      isToolKitCheckRework ||
+      isCsvcProjectAssigned ||
+      isCsvcMilestoneCompleted;
 
     // 1. Fetch work order details via Firestore REST API (with robust fallback to extra)
     const fetchedWorkOrder = isNonWorkOrderEvent ? null : await fetchWorkOrder(workOrderId, idToken);
@@ -970,15 +981,53 @@ app.post('/api/push', async (req: Request, res: Response) => {
       const isTechSelfCreated =
         workOrder.requestOrigin === 'KTV tự tạo' || workOrder.selfCreated === true;
 
-      if (isToolKitCheckOpened) {
+      if (isScheduledJobStarted) {
+        const assigneeIdList: string[] = Array.isArray(workOrder.assigneeIds)
+          ? workOrder.assigneeIds.map((u: any) => String(u))
+          : [];
+        const isAssignedDirect =
+          Boolean(workOrder.assigneeId && subUid === String(workOrder.assigneeId)) ||
+          assigneeIdList.includes(subUid);
+        const isTeamTech = workOrder.assigneeType === 'team' && isTechnician;
+
+        if (isAssignedDirect || isTeamTech) {
+          shouldSend = true;
+          reason = isTeamTech
+            ? 'Kỹ thuật viên trong phòng kỹ thuật (Việc hẹn trước bắt đầu hôm nay)'
+            : 'Người phụ trách công việc (Việc hẹn trước bắt đầu hôm nay)';
+        } else {
+          const skipReason = 'Thông báo việc bắt đầu hôm nay chỉ gửi cho người phụ trách';
+          skippedList.push({
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            reason: skipReason,
+          });
+          deviceResults.push({
+            id: subDoc.id,
+            uid: subUid,
+            email: subEmail,
+            role: subRole,
+            platform: subPlatform,
+            endpointHash: subDoc.id,
+            status: 'skipped',
+            resultMessage: `Bỏ qua (${skipReason})`,
+            reason: skipReason,
+          });
+        }
+      } else if (isToolKitCheckOpened || isCsvcProjectAssigned) {
         const recipientSet = new Set<string>(
           Array.isArray(extra?.recipientUids) ? extra.recipientUids.map((u: any) => String(u)) : []
         );
         if (recipientSet.has(subUid)) {
           shouldSend = true;
-          reason = 'Kỹ thuật viên được giao phiếu kiểm kê mới';
+          reason = isCsvcProjectAssigned
+            ? 'Kỹ thuật viên được phân công dự án CSVC'
+            : 'Kỹ thuật viên được giao phiếu kiểm kê mới';
         } else {
-          const skipReason = 'Thông báo mở đợt kiểm kê chỉ gửi cho kỹ thuật viên có phiếu mới';
+          const skipReason = isCsvcProjectAssigned
+            ? 'Thông báo phân công dự án CSVC chỉ gửi cho kỹ thuật viên được giao'
+            : 'Thông báo mở đợt kiểm kê chỉ gửi cho kỹ thuật viên có phiếu mới';
           skippedList.push({
             email: subEmail,
             role: subRole,
@@ -1048,7 +1097,7 @@ app.post('/api/push', async (req: Request, res: Response) => {
           });
         }
       } else if (isAdmin) {
-        // Admin nhận mọi sự kiện của mọi việc (bao gồm pending_approval, rework_requested, approved, machine_issue_reported, toolkit_report_created, toolkit_check_submitted)
+        // Admin nhận mọi sự kiện của mọi việc (bao gồm pending_approval, rework_requested, approved, machine_issue_reported, toolkit_report_created, toolkit_check_submitted, csvc_milestone_completed)
         shouldSend = true;
         reason = isMachineIssueEvent
           ? 'Admin hệ thống (Cảnh báo máy móc hỏng/mất)'
@@ -1056,9 +1105,18 @@ app.post('/api/push', async (req: Request, res: Response) => {
           ? 'Admin hệ thống (Báo cáo đồ nghề cá nhân mới)'
           : isToolKitCheckSubmitted
           ? 'Admin hệ thống (Phiếu kiểm kê đồ nghề chờ xác nhận)'
+          : isCsvcMilestoneCompleted
+          ? 'Admin hệ thống (KTV hoàn thành mốc dự án CSVC)'
           : 'Admin hệ thống (Nhận tất cả sự kiện)';
-      } else if (isMachineIssueEvent || isToolKitReportCreated || isToolKitCheckSubmitted) {
-        const skipReason = isToolKitCheckSubmitted
+      } else if (
+        isMachineIssueEvent ||
+        isToolKitReportCreated ||
+        isToolKitCheckSubmitted ||
+        isCsvcMilestoneCompleted
+      ) {
+        const skipReason = isCsvcMilestoneCompleted
+          ? 'Thông báo hoàn thành mốc dự án CSVC chỉ gửi cho Admin'
+          : isToolKitCheckSubmitted
           ? 'Phiếu kiểm kê nộp chờ xác nhận chỉ gửi cho Admin'
           : isToolKitReportCreated
           ? 'Báo cáo đồ nghề cá nhân chỉ gửi cho Admin'
@@ -1253,6 +1311,11 @@ app.post('/api/push', async (req: Request, res: Response) => {
         body = `${callerName} ${extra?.changes || `giao việc ${code} cho ${workOrder.assigneeName || 'kỹ thuật viên'}`} tại ${location}`;
         break;
 
+      case 'scheduled_job_started':
+        title = `Việc bắt đầu hôm nay: ${woTitle}`;
+        body = `${code ? `[${code}] ` : ''}Tại ${location}${workOrder.dueDate ? ` · Hạn ${String(workOrder.dueDate).slice(0, 10)}` : ''}`;
+        break;
+
       case 'status_changed': {
         const displayNextStatus = getPushStatusLabel(extra?.newStatus || workOrder.status);
         title = `${prefix}🔄 Đổi trạng thái: ${code ? `${code} - ` : ''}${displayNextStatus}`;
@@ -1380,6 +1443,24 @@ app.post('/api/push', async (req: Request, res: Response) => {
         break;
       }
 
+      case 'csvc_project_assigned': {
+        const projectTitle = String(extra?.projectTitle || 'Dự án CSVC').trim();
+        const locName = String(extra?.locationName || '').trim();
+        const plannedEnd = String(extra?.plannedEnd || '').trim();
+        title = `🏗️ Dự án CSVC mới: ${projectTitle}`;
+        body = `${callerName} phân công bạn tham gia dự án "${projectTitle}"${locName ? ` tại ${locName}` : ''}${plannedEnd ? ` (hạn ${plannedEnd})` : ''}`;
+        break;
+      }
+
+      case 'csvc_milestone_completed': {
+        const projectTitle = String(extra?.projectTitle || 'Dự án CSVC').trim();
+        const milestoneTitle = String(extra?.milestoneTitle || 'Mốc công việc').trim();
+        const locName = String(extra?.locationName || '').trim();
+        title = `✅ Hoàn thành mốc dự án CSVC`;
+        body = `${callerName} đã hoàn thành mốc "${milestoneTitle}" của dự án "${projectTitle}"${locName ? ` (${locName})` : ''}`;
+        break;
+      }
+
       default:
         res.status(400).json({ error: `Sự kiện không hỗ trợ: ${event}` });
         return;
@@ -1391,7 +1472,9 @@ app.post('/api/push', async (req: Request, res: Response) => {
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       url:
-        event === 'machine_issue_reported'
+        isCsvcProjectAssigned || isCsvcMilestoneCompleted
+          ? '/?tab=csvcProjects'
+          : event === 'machine_issue_reported'
           ? '/?tab=toolkits&sub=shared'
           : isToolKitCheckSubmitted
           ? '/?tab=toolkits&sub=checks'
@@ -1403,7 +1486,9 @@ app.post('/api/push', async (req: Request, res: Response) => {
       workOrderId,
       code,
       tag:
-        event === 'machine_issue_reported'
+        isCsvcProjectAssigned || isCsvcMilestoneCompleted
+          ? `csvc-${workOrderId}`
+          : event === 'machine_issue_reported'
           ? `machine-${workOrderId}`
           : isToolKitCheckOpened || isToolKitCheckSubmitted || isToolKitCheckRework
           ? `toolkit-check-${workOrderId}`

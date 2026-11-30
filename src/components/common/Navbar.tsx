@@ -1,5 +1,5 @@
 import React from 'react';
-import { Wrench, LogOut, ShieldCheck, UserCheck, Eye, HardHat, RefreshCw, Bell, Store } from 'lucide-react';
+import { Wrench, LogOut, ShieldCheck, UserCheck, Eye, HardHat, RefreshCw, Bell, Store, FolderKanban } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { RoleBadge } from './Badge';
 
@@ -10,6 +10,8 @@ interface NavbarProps {
   isToolKitsActive?: boolean;
   hasToolKitAlert?: boolean;
   onOpenToolKits?: () => void;
+  isCsvcProjectsActive?: boolean;
+  onOpenCsvcProjects?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -19,6 +21,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   isToolKitsActive = false,
   hasToolKitAlert = false,
   onOpenToolKits,
+  isCsvcProjectsActive = false,
+  onOpenCsvcProjects,
 }) => {
   const { userProfile, logout } = useAuth();
 
@@ -76,6 +80,22 @@ export const Navbar: React.FC<NavbarProps> = ({
               {hasToolKitAlert && (
                 <span className="w-2 h-2 rounded-full bg-rose-600 ring-2 ring-white" />
               )}
+            </button>
+          )}
+
+          {onOpenCsvcProjects && (
+            <button
+              type="button"
+              onClick={onOpenCsvcProjects}
+              title="Dự án CSVC"
+              className={`relative md:hidden inline-flex items-center gap-1.5 px-2.5 min-h-[38px] rounded-xl text-xs font-semibold border transition-colors active:scale-95 touch-manipulation ${
+                isCsvcProjectsActive
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <FolderKanban className="w-3.5 h-3.5" />
+              <span>Dự án</span>
             </button>
           )}
 

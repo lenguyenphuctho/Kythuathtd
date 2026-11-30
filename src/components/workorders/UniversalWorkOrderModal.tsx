@@ -54,6 +54,12 @@ import {
   WorkOrderCodeGenerationError,
   WORK_ORDER_CODE_ERROR_MESSAGE,
 } from '../../services/workOrderCodeService';
+import {
+  addDaysYmd,
+  getTodayHoChiMinh,
+  getWorkOrderDueYmd,
+  isScheduledJob,
+} from '../../utils/maintenanceUtils';
 
 export interface UniversalWorkOrderModalProps {
   isOpen: boolean;
@@ -244,9 +250,18 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
   const [duePreset, setDuePreset] = useState<'today' | 'tomorrow' | '3days' | 'custom'>(
     targetWorkOrder?.dueDate ? 'custom' : 'tomorrow'
   );
+  const [customStartDate, setCustomStartDate] = useState<string>(() => {
+    if (targetWorkOrder?.startDate) {
+      return targetWorkOrder.startDate.slice(0, 10);
+    }
+    return getTodayHoChiMinh();
+  });
   const [customDueDate, setCustomDueDate] = useState<string>(() => {
     if (targetWorkOrder?.dueDate) {
-      return targetWorkOrder.dueDate.split('T')[0];
+      return getWorkOrderDueYmd(targetWorkOrder.dueDate) || targetWorkOrder.dueDate.split('T')[0];
+    }
+    if (isAdmin) {
+      return getTodayHoChiMinh();
     }
     const d = new Date();
     d.setDate(d.getDate() + 1);
@@ -278,6 +293,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       setDescription(targetWorkOrder.description || '');
       setLocationId(targetWorkOrder.locationId || locations[0]?.id || '');
       setEquipmentId(targetWorkOrder.equipmentId);
+      setOrderType(targetWorkOrder.orderType || 'repair');
       setPriority(targetWorkOrder.priority || 'trung_binh');
       const origin = getWorkOrderOrigin(targetWorkOrder);
       setRequestOrigin(origin === 'Chưa phân loại' ? 'Cửa hàng yêu cầu' : origin);
@@ -307,19 +323,25 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       }
       if (targetWorkOrder.dueDate) {
         setDuePreset('custom');
-        setCustomDueDate(targetWorkOrder.dueDate.split('T')[0]);
+        setCustomDueDate(
+          getWorkOrderDueYmd(targetWorkOrder.dueDate) || targetWorkOrder.dueDate.split('T')[0]
+        );
       }
+      setCustomStartDate(
+        targetWorkOrder.startDate ? targetWorkOrder.startDate.slice(0, 10) : getTodayHoChiMinh()
+      );
     }
   }, [targetWorkOrder, locations, firstAvailableStaffUid, assignableStaff]);
 
-  // Compute workload for each staff (number of active jobs)
+  // Compute workload for each staff (number of active jobs, excluding scheduled future jobs)
   const techWorkloadMap = useMemo(() => {
+    const todayHcm = getTodayHoChiMinh();
     const map = new Map<string, number>();
     assignableStaff.forEach((s) => {
       if (s.uid) map.set(s.uid, 0);
     });
     workOrders.forEach((wo) => {
-      if (!isWorkOrderCompleted(wo)) {
+      if (!isWorkOrderCompleted(wo) && !isScheduledJob(wo, todayHcm)) {
         if (wo.assigneeType === 'multiple' && Array.isArray(wo.assigneeIds)) {
           wo.assigneeIds.forEach((uid) => {
             map.set(uid, (map.get(uid) || 0) + 1);
@@ -382,8 +404,28 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
     }
   };
 
+  // Admin custom date range validation
+  const isAdminDateRangeInvalid =
+    isAdmin &&
+    duePreset === 'custom' &&
+    Boolean(customStartDate && customDueDate && customDueDate < customStartDate);
+  const isAdminDateMissing =
+    isAdmin && duePreset === 'custom' && (!customStartDate || !customDueDate);
+
   // Calculate final due date
-  const calculateFinalDueDate = (): string => {
+  const calculateFinalDueDate = (todayHcm: string): string => {
+    if (isAdmin) {
+      if (duePreset === 'today') {
+        return todayHcm + 'T18:00:00';
+      } else if (duePreset === 'tomorrow') {
+        return addDaysYmd(todayHcm, 1) + 'T18:00:00';
+      } else if (duePreset === '3days') {
+        return addDaysYmd(todayHcm, 3) + 'T18:00:00';
+      } else if (duePreset === 'custom' && customDueDate) {
+        return customDueDate + 'T18:00:00';
+      }
+      return addDaysYmd(todayHcm, 1) + 'T18:00:00';
+    }
     const now = new Date();
     if (duePreset === 'today') {
       return now.toISOString().split('T')[0] + 'T18:00:00';
@@ -424,6 +466,16 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       return;
     }
 
+    if (isAdminDateRangeInvalid) {
+      onError('Hạn phải sau hoặc bằng ngày bắt đầu');
+      return;
+    }
+
+    if (isAdminDateMissing) {
+      onError('Vui lòng chọn đầy đủ ngày bắt đầu và hạn hoàn thành');
+      return;
+    }
+
     // Validation for "Cửa hàng yêu cầu"
     const effectiveOrigin: WorkOrderRequestOrigin = isRequester
       ? 'Cửa hàng yêu cầu'
@@ -439,7 +491,14 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
     try {
       setIsSubmitting(true);
       const now = new Date().toISOString();
-      const finalDueDate = calculateFinalDueDate();
+      const todayHcm = getTodayHoChiMinh();
+      const finalDueDate = calculateFinalDueDate(todayHcm);
+      const adminStartDate = isAdmin
+        ? duePreset === 'custom'
+          ? customStartDate
+          : todayHcm
+        : undefined;
+      const isAdminFutureScheduled = Boolean(adminStartDate && adminStartDate > todayHcm);
 
       // Resolve store name
       const storeIdToUse = requestingStoreId || locationId;
@@ -532,6 +591,9 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           description: description.trim(),
           locationId,
           priority,
+          ...(formMode === 'standard'
+            ? { orderType: electricalAssetId ? 'electrical' : orderType }
+            : {}),
           requestOrigin: effectiveOrigin,
           assigneeType: finalAssigneeType,
           assigneeIds: finalAssigneeIds,
@@ -541,6 +603,13 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           assignedAt: now,
           dueDate: finalDueDate,
         };
+
+        if (isAdmin && adminStartDate) {
+          updatePayload.startDate = adminStartDate;
+          if (!isAdminFutureScheduled) {
+            updatePayload.startNotifiedAt = now;
+          }
+        }
 
         if (effectiveOrigin === 'Cửa hàng yêu cầu') {
           updatePayload.requestingStoreId = storeIdToUse;
@@ -574,11 +643,13 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           });
         }
 
-        // Non-blocking Web Push notification for assignment
-        triggerPushNotification('assigned', targetWorkOrder.id, {
-          actorName: userProfile.displayName,
-          changes: finalAssigneeName ? `giao việc cho ${finalAssigneeName}` : 'cập nhật công việc',
-        });
+        // Non-blocking Web Push notification for assignment (skip if future scheduled)
+        if (!isAdminFutureScheduled) {
+          triggerPushNotification('assigned', targetWorkOrder.id, {
+            actorName: userProfile.displayName,
+            changes: finalAssigneeName ? `giao việc cho ${finalAssigneeName}` : 'cập nhật công việc',
+          });
+        }
 
         const updatedOrder: WorkOrder = {
           ...targetWorkOrder,
@@ -616,6 +687,13 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         createdAt: now,
         dueDate: finalDueDate,
       };
+
+      if (isAdmin && adminStartDate) {
+        newOrderData.startDate = adminStartDate;
+        if (!isAdminFutureScheduled) {
+          newOrderData.startNotifiedAt = now;
+        }
+      }
 
       if (isTechnician) {
         newOrderData.selfCreated = true;
@@ -665,21 +743,23 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
         });
       }
 
-      // Non-blocking Web Push notification
-      const resolvedLocationName = locations.find((l) => l.id === locationId)?.name || storeName || '';
-      triggerPushNotification('new_request', docRef.id, {
-        actorName: userProfile.displayName,
-        workOrderCode: code,
-        workOrderTitle: title.trim(),
-        locationName: resolvedLocationName,
-        priority,
-        status: finalStatus,
-        assigneeId: finalAssigneeId,
-        assigneeName: finalAssigneeName,
-        assigneeType: finalAssigneeType,
-        assigneeIds: finalAssigneeIds,
-        changes: finalAssigneeName ? `tạo việc mới và giao cho ${finalAssigneeName}` : 'tạo yêu cầu sửa chữa mới',
-      });
+      // Non-blocking Web Push notification (bỏ qua thông báo "việc mới" ngay khi tạo nếu là việc hẹn trước)
+      if (!isAdminFutureScheduled) {
+        const resolvedLocationName = locations.find((l) => l.id === locationId)?.name || storeName || '';
+        triggerPushNotification('new_request', docRef.id, {
+          actorName: userProfile.displayName,
+          workOrderCode: code,
+          workOrderTitle: title.trim(),
+          locationName: resolvedLocationName,
+          priority,
+          status: finalStatus,
+          assigneeId: finalAssigneeId,
+          assigneeName: finalAssigneeName,
+          assigneeType: finalAssigneeType,
+          assigneeIds: finalAssigneeIds,
+          changes: finalAssigneeName ? `tạo việc mới và giao cho ${finalAssigneeName}` : 'tạo yêu cầu sửa chữa mới',
+        });
+      }
 
       const createdWorkOrder: WorkOrder = {
         id: docRef.id,
@@ -939,10 +1019,17 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
                 </label>
                 <select
                   value={orderType}
-                  onChange={(e) => setOrderType(e.target.value as WorkOrderType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as WorkOrderType;
+                    setOrderType(nextType);
+                    if (nextType === 'planned_repair') {
+                      setPriority('trung_binh');
+                    }
+                  }}
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs focus:ring-2 focus:ring-blue-500"
                 >
                   <option value="repair">Sửa chữa sự cố (Đột xuất)</option>
+                  <option value="planned_repair">Sửa chữa thường (Có kế hoạch)</option>
                   <option value="maintenance">Bảo dưỡng định kỳ</option>
                   <option value="electrical">Sự cố hệ thống điện</option>
                   <option value="inspection">Kiểm tra / Giám định</option>
@@ -1094,7 +1181,14 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
               </button>
               <button
                 type="button"
-                onClick={() => setDuePreset('custom')}
+                onClick={() => {
+                  if (isAdmin && !targetWorkOrder && duePreset !== 'custom') {
+                    const todayHcm = getTodayHoChiMinh();
+                    setCustomStartDate(todayHcm);
+                    setCustomDueDate(todayHcm);
+                  }
+                  setDuePreset('custom');
+                }}
                 className={`py-2 px-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
                   duePreset === 'custom'
                     ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
@@ -1106,14 +1200,60 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
             </div>
 
             {duePreset === 'custom' && (
-              <div className="pt-1">
-                <input
-                  type="date"
-                  value={customDueDate}
-                  onChange={(e) => setCustomDueDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono font-bold"
-                />
-              </div>
+              isAdmin ? (
+                <div className="pt-1.5 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        Từ ngày
+                      </label>
+                      <input
+                        type="date"
+                        value={customStartDate}
+                        onChange={(e) => setCustomStartDate(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-xl border text-xs font-mono font-bold ${
+                          isAdminDateRangeInvalid
+                            ? 'border-rose-400 bg-rose-50/40 text-rose-900'
+                            : 'border-slate-200 bg-white text-slate-900'
+                        }`}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                        Đến ngày
+                      </label>
+                      <input
+                        type="date"
+                        value={customDueDate}
+                        onChange={(e) => setCustomDueDate(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-xl border text-xs font-mono font-bold ${
+                          isAdminDateRangeInvalid
+                            ? 'border-rose-400 bg-rose-50/40 text-rose-900'
+                            : 'border-slate-200 bg-white text-slate-900'
+                        }`}
+                      />
+                    </div>
+                  </div>
+                  {isAdminDateRangeInvalid && (
+                    <p className="text-[11px] font-bold text-rose-600">
+                      Hạn phải sau hoặc bằng ngày bắt đầu
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                    <Info className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                    <span>Thông báo hẹn trước được gửi khi quản trị mở ứng dụng vào ngày bắt đầu.</span>
+                  </p>
+                </div>
+              ) : (
+                <div className="pt-1">
+                  <input
+                    type="date"
+                    value={customDueDate}
+                    onChange={(e) => setCustomDueDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono font-bold"
+                  />
+                </div>
+              )
             )}
           </div>
 
@@ -1380,7 +1520,13 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           <div className="pt-2">
             <button
               type="submit"
-              disabled={isSubmitting || isCompressingPhoto || (isRequester && availableLocations.length === 0)}
+              disabled={
+                isSubmitting ||
+                isCompressingPhoto ||
+                isAdminDateRangeInvalid ||
+                isAdminDateMissing ||
+                (isRequester && availableLocations.length === 0)
+              }
               className="w-full min-h-[48px] py-3.5 px-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:scale-98 text-white font-black text-sm shadow-md shadow-blue-500/25 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               {isSubmitting ? (
