@@ -6,6 +6,7 @@ import {
   EquipmentStatus,
   UserRole,
   getWorkOrderApproverInfo,
+  isWorkOrderUnassigned,
 } from '../../types';
 import { getPriorityMeta, getStatusMeta, getEquipmentStatusMeta, getRoleName, getRoleBadgeClass } from '../../utils/formatters';
 
@@ -97,10 +98,7 @@ export const NewOrderStageBadge: React.FC<{
 }> = ({ workOrder }) => {
   if (workOrder.status !== 'Mới') return null;
 
-  const isUnassigned =
-    !workOrder.assigneeId &&
-    workOrder.assigneeType !== 'team' &&
-    !(workOrder.assigneeIds && workOrder.assigneeIds.length > 0);
+  const isUnassigned = isWorkOrderUnassigned(workOrder);
 
   if (isUnassigned) {
     return (
@@ -156,6 +154,8 @@ export const NewOrderStageBadge: React.FC<{
 export const AcknowledgmentBadge: React.FC<{
   workOrder: {
     assigneeId?: string;
+    assigneeType?: string;
+    assigneeIds?: string[];
     acknowledged?: boolean;
     assignedAt?: string | null;
     acknowledgedAt?: string | null;
@@ -163,8 +163,8 @@ export const AcknowledgmentBadge: React.FC<{
   };
   compact?: boolean;
 }> = ({ workOrder, compact = false }) => {
-  // Only display badge if assigned to someone
-  if (!workOrder.assigneeId) return null;
+  // Only display badge if assigned to someone or team
+  if (isWorkOrderUnassigned(workOrder)) return null;
 
   // Legacy work orders (acknowledged is undefined) are treated as acknowledged without warning
   if (workOrder.acknowledged === undefined) {

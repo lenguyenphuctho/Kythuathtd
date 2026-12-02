@@ -57,6 +57,7 @@ import {
   getWorkOrderAssigneeDisplay,
   hasNonTechnicalAssignee,
   isWorkOrderAssignedTo,
+  isWorkOrderUnassigned,
   isWorkOrderCompleted,
   getWorkOrderStatusLabel,
   getWorkOrderApproverInfo,
@@ -927,8 +928,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
       } else if (
         workOrder.status === 'Chờ CHT xác nhận' &&
         advancedTargetStatus === 'Mới' &&
-        !workOrder.assigneeId &&
-        !workOrder.assigneeType
+        isWorkOrderUnassigned(workOrder)
       ) {
         updates.assigneeType = 'team';
       }
@@ -1981,7 +1981,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                   )}
 
                   {/* 0. Admin quick share / remind via Zalo */}
-                  {isAdmin && (workOrder.assigneeId || workOrder.assigneeType === 'team' || workOrder.assigneeType === 'multiple') && (
+                  {isAdmin && !isWorkOrderUnassigned(workOrder) && (
                     <button
                       type="button"
                       onClick={() => {

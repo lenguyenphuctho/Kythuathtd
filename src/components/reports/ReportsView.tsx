@@ -53,6 +53,7 @@ import {
   CsvcMilestone,
   getWorkOrderOrigin,
   getWorkOrderAssigneeDisplay,
+  isWorkOrderUnassigned,
   isWorkOrderAssignedTo,
   getWorkOrderStatusLabel,
   getPlanType,
@@ -889,13 +890,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       if (!isStoreNonTechStatus(wo.status)) {
         techOrdersCount += 1;
         let assigneeBucket = 'Chưa phân công';
-        if (wo.assigneeType === 'team') {
-          assigneeBucket = 'Phòng kỹ thuật';
-        } else if (wo.assigneeType === 'multiple') {
-          assigneeBucket = 'Nhiều người';
-        } else if (wo.assigneeType === 'single' || wo.assigneeId) {
-          const tech = technicians.find((t) => t.uid === (wo.assigneeIds?.[0] || wo.assigneeId));
-          assigneeBucket = tech?.displayName || wo.assigneeName || 'Kỹ thuật viên';
+        if (!isWorkOrderUnassigned(wo)) {
+          if (wo.assigneeType === 'team') {
+            assigneeBucket = 'Phòng kỹ thuật';
+          } else if (wo.assigneeType === 'multiple' || (wo.assigneeIds && wo.assigneeIds.length > 1)) {
+            assigneeBucket = 'Nhiều người';
+          } else {
+            const tech = technicians.find((t) => t.uid === (wo.assigneeIds?.[0] || wo.assigneeId));
+            assigneeBucket = tech?.displayName || wo.assigneeName || 'Kỹ thuật viên';
+          }
         }
         const a = assigneeMap.get(assigneeBucket) || { count: 0, cost: 0 };
         assigneeMap.set(assigneeBucket, { count: a.count + 1, cost: a.cost + total });

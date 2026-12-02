@@ -28,6 +28,7 @@ import {
   EquipmentItem,
   UserProfile,
   isWorkOrderCompleted,
+  isWorkOrderUnassigned,
   isStoreNonTechStatus,
   getWorkOrderAssigneeDisplay,
 } from '../../types';
@@ -86,7 +87,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
   // a. Việc chưa giao
   const unassignedOrders = useMemo(() => {
     return workOrders.filter(
-      (w) => !w.assigneeId && !isWorkOrderCompleted(w) && !isScheduledJob(w, todayStr)
+      (w) => isWorkOrderUnassigned(w) && !isWorkOrderCompleted(w) && !isScheduledJob(w, todayStr)
     );
   }, [workOrders, todayStr]);
 
@@ -94,7 +95,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
   const unacknowledgedOrders = useMemo(() => {
     return workOrders.filter(
       (w) =>
-        w.assigneeId &&
+        !isWorkOrderUnassigned(w) &&
         w.acknowledged === false &&
         !isWorkOrderCompleted(w) &&
         !isScheduledJob(w, todayStr)
@@ -144,7 +145,8 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
         !isStoreNonTechStatus(w.status) &&
         !isWorkOrderCompleted(w) &&
         !isScheduledJob(w, todayStr) &&
-        (w.status === 'Mới' || (!w.assigneeId && w.assigneeType !== 'team' && (!w.assigneeIds || w.assigneeIds.length === 0)))
+        isWorkOrderUnassigned(w) &&
+        w.status === 'Mới'
     );
   }, [workOrders, todayStr]);
 
@@ -548,7 +550,8 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
                 wo.source === 'request' &&
                 !isStoreNonTechStatus(wo.status) &&
                 !isWorkOrderCompleted(wo) &&
-                (wo.status === 'Mới' || (!wo.assigneeId && wo.assigneeType !== 'team' && (!wo.assigneeIds || wo.assigneeIds.length === 0)));
+                isWorkOrderUnassigned(wo) &&
+                wo.status === 'Mới';
               const isOverdue = isWorkOrderOverdue(wo, todayStr);
 
               return (
@@ -608,7 +611,7 @@ export const AdminMobileHome: React.FC<AdminMobileHomeProps> = ({
                   {/* Meta */}
                   <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100 flex-wrap gap-2">
                     <div>
-                      {wo.assigneeName || wo.assigneeType === 'team' || (wo.assigneeIds && wo.assigneeIds.length > 0) ? (
+                      {!isWorkOrderUnassigned(wo) ? (
                         <span>Phụ trách: <strong className="text-slate-800">{getWorkOrderAssigneeDisplay(wo)}</strong></span>
                       ) : (
                         <span className="text-amber-700 font-bold">Chưa giao cho ai</span>

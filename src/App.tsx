@@ -53,6 +53,7 @@ import {
   AccessRequest,
   AdminKtSummaryConfig,
   isWorkOrderCompleted,
+  isWorkOrderUnassigned,
   getEffectiveTechnicians,
   isStoreNonTechStatus,
   isStoreTerminalStatus,
@@ -1197,10 +1198,7 @@ function MainApp() {
         const createdYmd = toHoChiMinhYmdFromRaw(wo.createdAt);
         if (createdYmd && startYmd <= createdYmd) return false;
         if (isWorkOrderCompleted(wo) || isStoreTerminalStatus(wo.status)) return false;
-        const hasAssignee =
-          Boolean(wo.assigneeId) ||
-          wo.assigneeType === 'team' ||
-          (Array.isArray(wo.assigneeIds) && wo.assigneeIds.length > 0);
+        const hasAssignee = !isWorkOrderUnassigned(wo);
         return hasAssignee;
       });
 

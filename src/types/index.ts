@@ -611,6 +611,20 @@ export function isWorkOrderAssignedTo(wo: WorkOrder, uid?: string | null): boole
   return false;
 }
 
+/**
+ * Kiểm tra xem công việc chưa được giao cho ai/nhóm nào hay chưa
+ * (Giao "Cả phòng" assigneeType === 'team' hoặc "Nhiều người" assigneeIds được coi là đã giao)
+ */
+export function isWorkOrderUnassigned(
+  wo: { assigneeId?: string; assigneeType?: string; assigneeIds?: string[] }
+): boolean {
+  return (
+    wo.assigneeType !== 'team' &&
+    !(wo.assigneeIds && wo.assigneeIds.length > 0) &&
+    !wo.assigneeId
+  );
+}
+
 
 export type WorkOrderPhotoPhase = 'before' | 'after';
 export type WorkOrderPhotoStorage = 'drive' | 'firestore';

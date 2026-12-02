@@ -576,11 +576,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
       if (isTechnicianOnly) {
         finalStatus = 'Đang xử lý';
       } else if (isAdmin) {
-        if (finalAssigneeId || finalAssigneeType === 'team' || finalAssigneeType === 'multiple') {
-          finalStatus = 'Đang xử lý';
-        } else {
-          finalStatus = 'Mới';
-        }
+        finalStatus = 'Mới';
       } else {
         finalStatus = 'Mới';
       }
@@ -600,7 +596,7 @@ export const UniversalWorkOrderModal: React.FC<UniversalWorkOrderModalProps> = (
           assigneeIds: finalAssigneeIds,
           assigneeId: finalAssigneeId,
           assigneeName: finalAssigneeName,
-          status: 'Đang xử lý',
+          status: 'Mới',
           assignedAt: now,
           dueDate: finalDueDate,
         };

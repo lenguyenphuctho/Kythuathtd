@@ -29,6 +29,7 @@ import {
   InventoryItem,
   getWorkOrderOrigin,
   isWorkOrderAssignedTo,
+  isWorkOrderUnassigned,
   getWorkOrderAssigneeDisplay,
   isWorkOrderCompleted,
   canUserApproveWorkOrder,
@@ -117,16 +118,14 @@ function matchesAdminQueue(
     case 'unassigned':
       return (
         !scheduled &&
-        !wo.assigneeId &&
-        wo.assigneeType !== 'team' &&
-        !(wo.assigneeIds && wo.assigneeIds.length > 0) &&
+        isWorkOrderUnassigned(wo) &&
         !isWorkOrderCompleted(wo) &&
         !isStoreNonTechStatus(wo.status)
       );
     case 'unacknowledged':
       return (
         !scheduled &&
-        Boolean(wo.assigneeId) &&
+        !isWorkOrderUnassigned(wo) &&
         wo.acknowledged === false &&
         !isWorkOrderCompleted(wo) &&
         !isStoreTerminalStatus(wo.status)
@@ -594,11 +593,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
 
         // 6. Người phụ trách (giữ nguyên các lựa chọn hiện có)
         if (adminFilters.assignee === 'unassigned') {
-          if (
-            wo.assigneeId ||
-            wo.assigneeType === 'team' ||
-            (wo.assigneeIds && wo.assigneeIds.length > 0)
-          ) {
+          if (!isWorkOrderUnassigned(wo)) {
             return false;
           }
         } else if (adminFilters.assignee === 'my_tasks') {
@@ -909,9 +904,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
       if (activeChip === 'Mới' && wo.status !== 'Mới') return false;
       if (
         activeChip === 'unassigned' &&
-        (wo.assigneeId ||
-          wo.assigneeType === 'team' ||
-          (wo.assigneeIds && wo.assigneeIds.length > 0) ||
+        (!isWorkOrderUnassigned(wo) ||
           isWorkOrderCompleted(wo) ||
           isStoreNonTechStatus(wo.status))
       ) {
@@ -919,7 +912,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
       }
       if (
         activeChip === 'unacknowledged' &&
-        (!wo.assigneeId ||
+        (isWorkOrderUnassigned(wo) ||
           wo.acknowledged !== false ||
           isWorkOrderCompleted(wo) ||
           isStoreTerminalStatus(wo.status))
@@ -993,7 +986,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
 
       // 5. Assignee filter
       if (assigneeFilter === 'unassigned') {
-        if (wo.assigneeId || wo.assigneeType === 'team' || (wo.assigneeIds && wo.assigneeIds.length > 0)) return false;
+        if (!isWorkOrderUnassigned(wo)) return false;
       } else if (assigneeFilter === 'my_tasks') {
         if (!isWorkOrderAssignedTo(wo, userProfile?.uid)) return false;
       } else if (assigneeFilter === 'team') {
@@ -1006,9 +999,9 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
 
       // 5b. Acknowledgment filter
       if (ackFilter === 'unacknowledged') {
-        if (!wo.assigneeId || wo.acknowledged !== false) return false;
+        if (isWorkOrderUnassigned(wo) || wo.acknowledged !== false) return false;
       } else if (ackFilter === 'acknowledged') {
-        if (!wo.assigneeId || wo.acknowledged === false) return false;
+        if (isWorkOrderUnassigned(wo) || wo.acknowledged === false) return false;
       }
 
       // 6. Search term filter with Vietnamese diacritics tolerance
@@ -1822,7 +1815,7 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
                   />
 
                   {/* Admin Quick Action Button: Gửi thông báo / Nhắc việc (Admin Only) */}
-                  {isAdmin && wo.assigneeId && (
+                  {isAdmin && !isWorkOrderUnassigned(wo) && (
                     <div
                       className="absolute top-3.5 right-3.5 flex items-center gap-1 z-10"
                       onClick={(e) => e.stopPropagation()}
@@ -1862,7 +1855,8 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
                     wo.source === 'request' &&
                     !isStoreNonTechStatus(wo.status) &&
                     !isWorkOrderCompleted(wo) &&
-                    (wo.status === 'Mới' || !wo.assigneeId) && (
+                    isWorkOrderUnassigned(wo) &&
+                    wo.status === 'Mới' && (
                     <div
                       className="mt-2.5 pt-2.5 border-t border-slate-100 flex items-center gap-2"
                       onClick={(e) => e.stopPropagation()}

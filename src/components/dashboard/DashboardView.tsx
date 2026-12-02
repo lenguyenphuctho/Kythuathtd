@@ -37,6 +37,7 @@ import {
   isStoreNonTechStatus,
   isStoreTerminalStatus,
   isWorkOrderAssignedTo,
+  isWorkOrderUnassigned,
   getWorkOrderAssigneeDisplay,
 } from '../../types';
 import { useAuth } from '../../context/AuthContext';
@@ -168,9 +169,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const unassignedNewOrders = useMemo(() => {
     return workOrders.filter(
       (w) =>
-        !w.assigneeId &&
-        w.assigneeType !== 'team' &&
-        (!w.assigneeIds || w.assigneeIds.length === 0) &&
+        isWorkOrderUnassigned(w) &&
         w.status === 'Mới' &&
         !isScheduledJob(w, todayHcm)
     );
@@ -180,7 +179,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const unacknowledgedOrders = useMemo(() => {
     return workOrders.filter(
       (w) =>
-        (w.assigneeId || w.assigneeType === 'team' || (w.assigneeIds && w.assigneeIds.length > 0)) &&
+        !isWorkOrderUnassigned(w) &&
         w.acknowledged === false &&
         !isWorkOrderCompleted(w) &&
         !isScheduledJob(w, todayHcm)
@@ -349,9 +348,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const myOverdue = myWorkOrders.filter((w) => isWorkOrderOverdue(w, todayHcm));
   const unassignedAll = workOrders.filter(
     (w) =>
-      !w.assigneeId &&
-      w.assigneeType !== 'team' &&
-      (!w.assigneeIds || w.assigneeIds.length === 0) &&
+      isWorkOrderUnassigned(w) &&
       !isWorkOrderCompleted(w) &&
       !isStoreNonTechStatus(w.status) &&
       !isScheduledJob(w, todayHcm)
