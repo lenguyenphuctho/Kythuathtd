@@ -88,6 +88,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       hide: !(isAdmin || isTechnician || isRequester),
     },
     {
+      id: 'storeMaintenance' as NavTab,
+      label: 'Bảo dưỡng & An toàn',
+      icon: CalendarCheck,
+      hide: !(isRequester && !isAdmin && !isTechnician && !isViewer),
+    },
+    {
       id: 'costs' as NavTab,
       label: 'Chi phí & Ngân sách',
       icon: BarChart3,

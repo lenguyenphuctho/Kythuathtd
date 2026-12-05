@@ -28,6 +28,7 @@ export type NavTab =
   | 'equipment'
   | 'toolkits'
   | 'csvcProjects'
+  | 'storeMaintenance'
   | 'maintenance'
   | 'costs'
   | 'electrical'
@@ -87,6 +88,11 @@ export const BottomNav: React.FC<BottomNavProps> = ({
             id: 'csvcProjects' as NavTab,
             label: 'Dự án CSVC',
             icon: FolderKanban,
+          },
+          {
+            id: 'storeMaintenance' as NavTab,
+            label: 'Bảo dưỡng',
+            icon: CalendarCheck,
           },
         ]
       : []),

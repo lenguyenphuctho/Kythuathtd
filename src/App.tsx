@@ -22,6 +22,7 @@ import { WorkOrderDetailModal } from './components/workorders/WorkOrderDetailMod
 import { TechnicianMobileHome } from './components/dashboard/TechnicianMobileHome';
 import { AdminMobileHome } from './components/dashboard/AdminMobileHome';
 import { TechnicianMaintenanceView } from './components/maintenance/TechnicianMaintenanceView';
+import { RequesterMaintenanceView } from './components/maintenance/RequesterMaintenanceView';
 import { TechnicianSelfCreateModal } from './components/workorders/TechnicianSelfCreateModal';
 import { AdminQuickAssignModal } from './components/workorders/AdminQuickAssignModal';
 import { ZaloShareModal } from './components/workorders/ZaloShareModal';
@@ -57,13 +58,15 @@ import {
   getEffectiveTechnicians,
   isStoreNonTechStatus,
   isStoreTerminalStatus,
+  getPlanType,
 } from './types';
 import {
   checkAndGenerateMaintenanceWorkOrders,
+  addDaysYmd,
   getTodayHoChiMinh,
   toHoChiMinhYmdFromRaw,
 } from './utils/maintenanceUtils';
-import { sendScheduledJobStartedPush } from './services/pushNotificationService';
+import { sendScheduledJobStartedPush, sendPpmUpcomingPush } from './services/pushNotificationService';
 import {
   countStandardWorkOrders,
   getRequesterWorkOrderSummary,
@@ -300,6 +303,16 @@ function MainApp() {
     );
   });
 
+  const [pendingStoreMaintenanceRoute, setPendingStoreMaintenanceRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const url = new URL(window.location.href);
+    return (
+      /^\/storemaintenance(\/|$)/i.test(url.pathname) ||
+      /^#\/?storemaintenance(\/|$|\?)/i.test(url.hash) ||
+      url.searchParams.get('tab')?.toLowerCase() === 'storemaintenance'
+    );
+  });
+
   const [toolKitsInitialSubTab, setToolKitsInitialSubTab] = useState<'personal' | 'shared' | 'checks'>(() => {
     if (typeof window === 'undefined') return 'personal';
     const url = new URL(window.location.href);
@@ -365,6 +378,17 @@ function MainApp() {
       changed = true;
     }
 
+    const isStoreMaintPath = /^\/storemaintenance(\/|$)/i.test(url.pathname);
+    const isStoreMaintHash = /^#\/?storemaintenance(\/|$|\?)/i.test(url.hash);
+    const isStoreMaintTab = url.searchParams.get('tab')?.toLowerCase() === 'storemaintenance';
+    if (isStoreMaintPath || isStoreMaintHash || isStoreMaintTab) {
+      if (isStoreMaintPath) url.pathname = '/';
+      if (isStoreMaintHash) url.hash = '';
+      if (isStoreMaintTab) url.searchParams.delete('tab');
+      setPendingStoreMaintenanceRoute(true);
+      changed = true;
+    }
+
     if (changed) {
       const cleanUrl = url.pathname + (url.search ? url.search : '') + url.hash;
       window.history.replaceState({}, '', cleanUrl);
@@ -397,7 +421,20 @@ function MainApp() {
     setPendingCsvcProjectsRoute(false);
   }, [authLoading, currentUser, userProfile, pendingCsvcProjectsRoute, isAdmin, isTechnician, isRequester, isViewer, isStoreStaff]);
 
-  // Chặn nếu người dùng tự sửa hash thành #toolkits trên thanh địa chỉ
+  // Xử lý truy cập trực tiếp bằng đường dẫn tới Bảo dưỡng & An toàn (CHỈ Cửa hàng trưởng / requester)
+  useEffect(() => {
+    if (authLoading || !currentUser || !userProfile) return;
+    if (!pendingStoreMaintenanceRoute) return;
+
+    if (isRequester && !isAdmin && !isTechnician && !isViewer && !isStoreStaff) {
+      setActiveTab('storeMaintenance');
+    } else {
+      setActiveTab('dashboard');
+    }
+    setPendingStoreMaintenanceRoute(false);
+  }, [authLoading, currentUser, userProfile, pendingStoreMaintenanceRoute, isAdmin, isTechnician, isRequester, isViewer, isStoreStaff]);
+
+  // Chặn nếu người dùng tự sửa hash trên thanh địa chỉ
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleHashOrPop = () => {
@@ -406,6 +443,26 @@ function MainApp() {
         /^\/toolkits(\/|$)/i.test(url.pathname) ||
         /^#\/?toolkits(\/|$|\?)/i.test(url.hash) ||
         url.searchParams.get('tab')?.toLowerCase() === 'toolkits';
+      const hitsStoreMaint =
+        /^\/storemaintenance(\/|$)/i.test(url.pathname) ||
+        /^#\/?storemaintenance(\/|$|\?)/i.test(url.hash) ||
+        url.searchParams.get('tab')?.toLowerCase() === 'storemaintenance';
+
+      if (hitsStoreMaint) {
+        if (window.history?.replaceState) {
+          url.pathname = '/';
+          url.hash = '';
+          url.searchParams.delete('tab');
+          window.history.replaceState({}, '', url.pathname + (url.search || ''));
+        }
+        if (isRequester && !isAdmin && !isTechnician && !isViewer && !isStoreStaff) {
+          setActiveTab('storeMaintenance');
+        } else {
+          setActiveTab('dashboard');
+        }
+        return;
+      }
+
       if (!hitsToolkits) return;
       const subParam = url.searchParams.get('sub')?.toLowerCase();
       if (window.history?.replaceState) {
@@ -432,7 +489,7 @@ function MainApp() {
       window.removeEventListener('hashchange', handleHashOrPop);
       window.removeEventListener('popstate', handleHashOrPop);
     };
-  }, [isAdmin, isTechnician]);
+  }, [isAdmin, isTechnician, isRequester, isViewer, isStoreStaff]);
 
   // Block direct path / hash navigation for storeStaff
   useEffect(() => {
@@ -870,7 +927,7 @@ function MainApp() {
       );
     }
 
-    // 7. Maintenance Plans (tech & admin only)
+    // 7. Maintenance Plans (admin/tech: toàn bộ; requester/CHT: chỉ theo locationId in userLocationIds)
     let unsubPlans = () => {};
     if (isAdmin || isTechnician) {
       unsubPlans = onSnapshot(
@@ -886,6 +943,47 @@ function MainApp() {
           }
         }
       );
+    } else if (isRequester && !isViewer && !isStoreStaff) {
+      if (userLocationIds && userLocationIds.length > 0) {
+        const chunkResults: Record<string, Map<string, MaintenancePlan>> = {};
+        const unsubs: (() => void)[] = [];
+        const recomputePlans = () => {
+          const merged = new Map<string, MaintenancePlan>();
+          Object.values(chunkResults).forEach((m) => {
+            m.forEach((val, key) => merged.set(key, val));
+          });
+          const items = Array.from(merged.values());
+          items.sort((a, b) => (a.nextDue || '').localeCompare(b.nextDue || ''));
+          setMaintenancePlans(items);
+        };
+        const chunkSize = 30;
+        for (let i = 0; i < userLocationIds.length; i += chunkSize) {
+          const chunk = userLocationIds.slice(i, i + chunkSize);
+          const chunkKey = `planLoc_${i}`;
+          chunkResults[chunkKey] = new Map();
+          const qPlans = query(
+            collection(db, 'maintenancePlans'),
+            where('locationId', 'in', chunk)
+          );
+          const u = onSnapshot(
+            qPlans,
+            (snap) => {
+              chunkResults[chunkKey].clear();
+              snap.docs.forEach((d) =>
+                chunkResults[chunkKey].set(d.id, { id: d.id, ...d.data() } as MaintenancePlan)
+              );
+              recomputePlans();
+            },
+            (err) => {
+              console.warn('Requester maintenancePlans query note:', err);
+            }
+          );
+          unsubs.push(u);
+        }
+        unsubPlans = () => unsubs.forEach((fn) => fn());
+      } else {
+        setMaintenancePlans([]);
+      }
     }
 
     // 8. Maintenance Logs (tech, admin & viewer)
@@ -1039,7 +1137,9 @@ function MainApp() {
     if (hasCheckedAutoMaintenance || maintenancePlans.length === 0) return;
 
     setHasCheckedAutoMaintenance(true);
-    checkAndGenerateMaintenanceWorkOrders(maintenancePlans, workOrders, userProfile, ppmTemplates)
+    checkAndGenerateMaintenanceWorkOrders(maintenancePlans, workOrders, userProfile, ppmTemplates, {
+      locations,
+    })
       .then((count) => {
         if (count > 0) {
           addToast('info', `Hệ thống vừa tự động lập ${count} phiếu bảo dưỡng định kỳ đến hạn.`);
@@ -1148,11 +1248,13 @@ function MainApp() {
     users,
   ]);
 
-  // Ref dữ liệu mới nhất cho bộ quét thông báo việc hẹn trước (chỉ Admin chạy)
+  // Ref dữ liệu mới nhất cho bộ quét thông báo việc hẹn trước & lịch bảo dưỡng sắp đến hạn (chỉ Admin chạy)
   const latestWorkOrdersRef = useRef<WorkOrder[]>(workOrders);
   const latestLocationsRef = useRef<LocationItem[]>(locations);
+  const latestMaintenancePlansRef = useRef<MaintenancePlan[]>(maintenancePlans);
   const latestUserProfileRef = useRef<UserProfile | null>(userProfile);
   const notifyingScheduledIdsRef = useRef<Set<string>>(new Set());
+  const notifyingUpcomingPlanKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     latestWorkOrdersRef.current = workOrders;
@@ -1163,10 +1265,14 @@ function MainApp() {
   }, [locations]);
 
   useEffect(() => {
+    latestMaintenancePlansRef.current = maintenancePlans;
+  }, [maintenancePlans]);
+
+  useEffect(() => {
     latestUserProfileRef.current = userProfile;
   }, [userProfile]);
 
-  // Thông báo đẩy best-effort khi việc hẹn trước đến ngày bắt đầu (CHỈ ADMIN chạy khi mở app & mỗi 30 phút)
+  // Thông báo đẩy best-effort khi việc hẹn trước đến ngày bắt đầu & lịch bảo dưỡng/an toàn sắp đến hạn trong 3 ngày (CHỈ ADMIN chạy khi mở app & mỗi 30 phút)
   useEffect(() => {
     if (
       !currentUser ||
@@ -1233,12 +1339,63 @@ function MainApp() {
       }
     };
 
+    // Nhắc trước tạm thời (best-effort từ trình duyệt Admin) cho Cửa hàng trưởng khi kế hoạch còn <= 3 ngày
+    const scanAndNotifyUpcomingPpmPlans = async () => {
+      if (cancelled) return;
+      const todayHcm = getTodayHoChiMinh();
+      const plus3DaysHcm = addDaysYmd(todayHcm, 3);
+      const plansList = latestMaintenancePlansRef.current;
+      const locMap = new Map(latestLocationsRef.current.map((l) => [l.id, l.name]));
+      const actorName = latestUserProfileRef.current?.displayName || 'Hệ thống';
+
+      const upcomingToNotify = plansList.filter((plan) => {
+        if (!plan.active || !plan.nextDue || !plan.locationId) return false;
+        const nextDueYmd = plan.nextDue.slice(0, 10);
+        if (nextDueYmd < todayHcm || nextDueYmd > plus3DaysHcm) return false;
+        if (plan.upcomingNotifiedFor === nextDueYmd) return false;
+        const dedupeKey = `${plan.id}::${nextDueYmd}`;
+        return !notifyingUpcomingPlanKeysRef.current.has(dedupeKey);
+      });
+
+      for (const plan of upcomingToNotify) {
+        if (cancelled) break;
+        const nextDueYmd = plan.nextDue.slice(0, 10);
+        const dedupeKey = `${plan.id}::${nextDueYmd}`;
+        notifyingUpcomingPlanKeysRef.current.add(dedupeKey);
+
+        const sent = await sendPpmUpcomingPush({
+          planId: plan.id,
+          planTitle: plan.title,
+          locationId: plan.locationId,
+          locationName: locMap.get(plan.locationId) || '',
+          planType: getPlanType(plan),
+          nextDue: nextDueYmd,
+          actorName,
+        });
+
+        if (sent) {
+          try {
+            await updateDoc(doc(db, 'maintenancePlans', plan.id), {
+              upcomingNotifiedFor: nextDueYmd,
+            });
+          } catch (err) {
+            console.warn(`Không thể ghi upcomingNotifiedFor cho kế hoạch ${plan.id}:`, err);
+            notifyingUpcomingPlanKeysRef.current.delete(dedupeKey);
+          }
+        } else {
+          notifyingUpcomingPlanKeysRef.current.delete(dedupeKey);
+        }
+      }
+    };
+
     const initialTimer = setTimeout(() => {
       scanAndNotifyScheduledJobs();
+      scanAndNotifyUpcomingPpmPlans();
     }, 2500);
 
     const intervalId = setInterval(() => {
       scanAndNotifyScheduledJobs();
+      scanAndNotifyUpcomingPpmPlans();
     }, 30 * 60 * 1000);
 
     return () => {
@@ -1277,13 +1434,22 @@ function MainApp() {
       return;
     }
 
+    // 0d. Bảo dưỡng & An toàn (chỉ xem) chỉ dành riêng cho Cửa hàng trưởng (requester)
+    if (
+      activeTab === 'storeMaintenance' &&
+      !(isRequester && !isAdmin && !isTechnician && !isViewer && !isStoreStaff)
+    ) {
+      setActiveTab('dashboard');
+      return;
+    }
+
     // 1. Non-admin trying to access admin-only tabs
     if (!isAdmin && (activeTab === 'costs' || activeTab === 'users' || activeTab === 'settings')) {
       setActiveTab('dashboard');
       return;
     }
 
-    // 2. Requester can access dashboard, workorders, and csvcProjects
+    // 2. Requester can access dashboard, workorders, csvcProjects, and storeMaintenance
     if (
       isRequester &&
       (activeTab === 'equipment' ||
@@ -1297,19 +1463,20 @@ function MainApp() {
       return;
     }
 
-    // 3. Viewer cannot access inventory, maintenance, reports, toolkits, csvcProjects
+    // 3. Viewer cannot access inventory, maintenance, storeMaintenance, reports, toolkits, csvcProjects
     if (
       isViewer &&
       (activeTab === 'inventory' ||
         activeTab === 'toolkits' ||
         activeTab === 'csvcProjects' ||
+        activeTab === 'storeMaintenance' ||
         activeTab === 'maintenance' ||
         activeTab === 'reports')
     ) {
       setActiveTab('workorders');
       return;
     }
-  }, [currentUser, isAdmin, isTechnician, isRequester, isViewer, activeTab]);
+  }, [currentUser, isAdmin, isTechnician, isRequester, isViewer, isStoreStaff, activeTab]);
 
   // Số việc cần CHT (requester) xử lý = (Chờ tôi xác nhận) + (Chờ nghiệm thu) dùng chung hàm đếm
   const requesterActionNeededCount = useMemo(() => {
@@ -1752,6 +1919,21 @@ function MainApp() {
                 }}
                 onSuccessToast={(msg) => addToast('success', msg)}
                 onErrorToast={(msg) => addToast('error', msg)}
+              />
+            )}
+
+          {activeTab === 'storeMaintenance' &&
+            isRequester &&
+            !isAdmin &&
+            !isTechnician &&
+            !isViewer &&
+            !isStoreStaff && (
+              <RequesterMaintenanceView
+                plans={maintenancePlans}
+                workOrders={workOrders}
+                locations={locations}
+                staffUsers={users}
+                userLocationIds={userLocationIds || []}
               />
             )}
 

@@ -192,6 +192,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
         userProfile,
         ppmTemplates,
         {
+          locations,
           onCodeError: (msg) => {
             codeErrorMsg = msg;
           },

@@ -72,7 +72,7 @@ import {
 } from './AdminWorkOrderFilterBar';
 import { doc, updateDoc, addDoc, collection } from 'firebase/firestore';
 import { db } from '../../services/firebase';
-import { triggerPushNotification } from '../../services/pushNotificationService';
+import { triggerPushNotification, triggerPpmDonePush } from '../../services/pushNotificationService';
 
 const ADMIN_OPEN_EXCLUDED_STATUSES: string[] = [
   'Hoàn thành',
@@ -1139,6 +1139,20 @@ export const WorkOrderList: React.FC<WorkOrderListProps> = ({
         actorName: userProfile.displayName,
         changes: 'đã nghiệm thu hoàn thành công việc',
       });
+      if ((wo.planId || wo.planType) && wo.locationId) {
+        const locName = locations.find((l) => l.id === wo.locationId)?.name || '';
+        triggerPpmDonePush({
+          workOrderId: wo.id,
+          workOrderCode: wo.code,
+          workOrderTitle: wo.title,
+          locationId: wo.locationId,
+          locationName: locName,
+          planType: wo.planType === 'safety' ? 'safety' : 'maintenance',
+          hasChecklistSummary: Boolean(wo.checklistSummary),
+          failCount: wo.checklistSummary?.failCount ?? 0,
+          actorName: userProfile.displayName,
+        });
+      }
       onSuccessToast(`Đã nghiệm thu hoàn thành công việc ${wo.code}`);
       onRefresh();
     } catch (err) {

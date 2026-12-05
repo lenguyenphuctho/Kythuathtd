@@ -813,6 +813,8 @@ export interface MaintenancePlan {
   checklistMode?: PlanChecklistMode; // Kế hoạch cũ không có trường này được coi là 'manual'
   checklist: string[];
   active: boolean;
+  /** Ngày nextDue (YYYY-MM-DD) đã gửi thông báo đẩy sắp đến hạn (3 ngày trước) cho Cửa hàng trưởng */
+  upcomingNotifiedFor?: string;
   createdAt: string;
 }
 

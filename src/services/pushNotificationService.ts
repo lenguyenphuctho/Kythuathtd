@@ -370,7 +370,11 @@ export type PushEventType =
   | 'toolkit_check_rework'
   | 'csvc_project_assigned'
   | 'csvc_milestone_completed'
-  | 'scheduled_job_started';
+  | 'scheduled_job_started'
+  | 'ppm_scheduled'
+  | 'ppm_started'
+  | 'ppm_done'
+  | 'ppm_upcoming';
 
 /**
  * Dispatch a push event after a Firestore mutation succeeds.
@@ -651,3 +655,135 @@ export async function sendScheduledJobStartedPush(params: {
     return false;
   }
 }
+
+/**
+ * Gửi thông báo đẩy tới Cửa hàng trưởng khi có lịch bảo dưỡng / an toàn định kỳ mới được lập cho cơ sở.
+ */
+export function triggerPpmScheduledPush(params: {
+  workOrderId: string;
+  workOrderCode?: string;
+  workOrderTitle?: string;
+  locationId: string;
+  locationName?: string;
+  planType?: 'maintenance' | 'safety';
+  dueDate?: string;
+  actorName?: string;
+}): void {
+  if (!params.locationId) return;
+  triggerPushNotification('ppm_scheduled', params.workOrderId, {
+    actorName: params.actorName,
+    workOrderCode: params.workOrderCode || '',
+    workOrderTitle: params.workOrderTitle || '',
+    locationId: params.locationId,
+    locationName: params.locationName || '',
+    planType: params.planType === 'safety' ? 'safety' : 'maintenance',
+    dueDate: params.dueDate || '',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Cửa hàng trưởng khi kỹ thuật bắt đầu thực hiện việc bảo dưỡng / an toàn định kỳ.
+ */
+export function triggerPpmStartedPush(params: {
+  workOrderId: string;
+  workOrderCode?: string;
+  workOrderTitle?: string;
+  locationId: string;
+  locationName?: string;
+  planType?: 'maintenance' | 'safety';
+  actorName?: string;
+}): void {
+  if (!params.locationId) return;
+  triggerPushNotification('ppm_started', params.workOrderId, {
+    actorName: params.actorName,
+    workOrderCode: params.workOrderCode || '',
+    workOrderTitle: params.workOrderTitle || '',
+    locationId: params.locationId,
+    locationName: params.locationName || '',
+    planType: params.planType === 'safety' ? 'safety' : 'maintenance',
+  });
+}
+
+/**
+ * Gửi thông báo đẩy tới Cửa hàng trưởng khi việc bảo dưỡng / an toàn định kỳ hoàn thành.
+ */
+export function triggerPpmDonePush(params: {
+  workOrderId: string;
+  workOrderCode?: string;
+  workOrderTitle?: string;
+  locationId: string;
+  locationName?: string;
+  planType?: 'maintenance' | 'safety';
+  hasChecklistSummary?: boolean;
+  failCount?: number;
+  actorName?: string;
+}): void {
+  if (!params.locationId) return;
+  triggerPushNotification('ppm_done', params.workOrderId, {
+    actorName: params.actorName,
+    workOrderCode: params.workOrderCode || '',
+    workOrderTitle: params.workOrderTitle || '',
+    locationId: params.locationId,
+    locationName: params.locationName || '',
+    planType: params.planType === 'safety' ? 'safety' : 'maintenance',
+    hasChecklistSummary: Boolean(params.hasChecklistSummary),
+    failCount: typeof params.failCount === 'number' ? params.failCount : 0,
+  });
+}
+
+/**
+ * Gửi thông báo đẩy best-effort (chạy từ trình duyệt Admin) tới Cửa hàng trưởng
+ * khi kế hoạch bảo dưỡng / an toàn sắp đến hạn trong 3 ngày tới.
+ * Trả về true nếu gọi /api/push thành công (để đánh dấu upcomingNotifiedFor).
+ */
+export async function sendPpmUpcomingPush(params: {
+  planId: string;
+  planTitle: string;
+  locationId: string;
+  locationName?: string;
+  planType?: 'maintenance' | 'safety';
+  nextDue: string;
+  actorName?: string;
+}): Promise<boolean> {
+  if (!params.locationId || !params.planId) return false;
+  try {
+    const user = auth.currentUser;
+    if (!user) return false;
+    const token = await user.getIdToken();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+    const res = await fetch('/api/push', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        event: 'ppm_upcoming',
+        workOrderId: params.planId,
+        extra: {
+          actorName: params.actorName || user.displayName || user.email?.split('@')[0] || 'Hệ thống',
+          planTitle: params.planTitle,
+          locationId: params.locationId,
+          locationName: params.locationName || '',
+          planType: params.planType === 'safety' ? 'safety' : 'maintenance',
+          nextDue: params.nextDue,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+    if (!res.ok) {
+      console.warn(`[Push] ppm_upcoming warning (status ${res.status})`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Push] ppm_upcoming failed:', err);
+    return false;
+  }
+}
+

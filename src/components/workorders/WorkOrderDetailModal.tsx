@@ -109,7 +109,11 @@ import {
 } from '../../utils/checklistUtils';
 import { TemplateChecklistSection } from './TemplateChecklistSection';
 import { ListChecks } from 'lucide-react';
-import { triggerPushNotification } from '../../services/pushNotificationService';
+import {
+  triggerPushNotification,
+  triggerPpmStartedPush,
+  triggerPpmDonePush,
+} from '../../services/pushNotificationService';
 
 interface WorkOrderDetailModalProps {
   workOrder: WorkOrder | null;
@@ -192,6 +196,10 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   const [isCancelingSelf, setIsCancelingSelf] = useState(false);
 
   // Checklist state: tách biệt mẫu checklist mới (snapshot + map) vs checklist nhập tay cũ (array)
+  const isPeriodicOrder = Boolean(workOrder && (workOrder.planId || workOrder.planType));
+  const isRequesterViewingPeriodic = Boolean(
+    isPeriodicOrder && isRequester && !isAdmin && !isTechnician
+  );
   const isTemplateChecklist = isTemplateChecklistOrder(workOrder);
   const isMaintenanceOrder = Boolean(
     !isTemplateChecklist &&
@@ -201,6 +209,12 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   );
   const [checklist, setChecklist] = useState<ChecklistResultItem[]>([]);
   const [isSavingChecklist, setIsSavingChecklist] = useState(false);
+
+  useEffect(() => {
+    if (isRequesterViewingPeriodic && (activeTab === 'checklist' || activeTab === 'photos')) {
+      setActiveTab('info');
+    }
+  }, [isRequesterViewingPeriodic, activeTab]);
 
   // Request Origin editing state (Admin only)
   const currentOrigin = workOrder ? getWorkOrderOrigin(workOrder) : 'Chưa phân loại';
@@ -700,12 +714,42 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           actorName: userProfile.displayName,
           changes: 'đã nghiệm thu hoàn thành công việc',
         });
+        if (isPeriodicOrder && workOrder.locationId) {
+          const finalSummary = updates.checklistSummary || workOrder.checklistSummary;
+          triggerPpmDonePush({
+            workOrderId: workOrder.id,
+            workOrderCode: workOrder.code,
+            workOrderTitle: workOrder.title,
+            locationId: workOrder.locationId,
+            locationName: location?.name || '',
+            planType: workOrder.planType === 'safety' ? 'safety' : 'maintenance',
+            hasChecklistSummary: Boolean(finalSummary),
+            failCount: finalSummary?.failCount ?? 0,
+            actorName: userProfile.displayName,
+          });
+        }
       } else {
         triggerPushNotification('status_changed', workOrder.id, {
           actorName: userProfile.displayName,
           newStatus: nextStatus,
           changes: `chuyển sang ${getWorkOrderStatusLabel(nextStatus)}`,
         });
+        if (
+          isPeriodicOrder &&
+          nextStatus === 'Đang xử lý' &&
+          (workOrder.status === 'Mới' || workOrder.status === 'Đã duyệt') &&
+          workOrder.locationId
+        ) {
+          triggerPpmStartedPush({
+            workOrderId: workOrder.id,
+            workOrderCode: workOrder.code,
+            workOrderTitle: workOrder.title,
+            locationId: workOrder.locationId,
+            locationName: location?.name || '',
+            planType: workOrder.planType === 'safety' ? 'safety' : 'maintenance',
+            actorName: userProfile.displayName,
+          });
+        }
       }
 
       // If completing a maintenance plan order (Admin/Tech allowed by Rules): write maintenanceLogs and calculate nextDue
@@ -1141,6 +1185,17 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
         actorName: userProfile.displayName,
         changes: 'đã tiếp nhận công việc này',
       });
+      if (isPeriodicOrder && workOrder.status === 'Mới' && workOrder.locationId) {
+        triggerPpmStartedPush({
+          workOrderId: workOrder.id,
+          workOrderCode: workOrder.code,
+          workOrderTitle: workOrder.title,
+          locationId: workOrder.locationId,
+          locationName: location?.name || '',
+          planType: workOrder.planType === 'safety' ? 'safety' : 'maintenance',
+          actorName: userProfile.displayName,
+        });
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `workOrders/${workOrder.id}`);
       onError('Không thể tiếp nhận công việc');
@@ -1746,31 +1801,35 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                   </button>
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => handleExportSlip(false)}
-                disabled={isExportingSlip}
-                className="px-3 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
-                title={
-                  isMobileOrTablet
-                    ? `Chia sẻ hoặc xuất phiếu PDF (Phieu_${workOrder.code}.pdf)`
-                    : `Tải xuống thẳng phiếu PDF (Phieu_${workOrder.code}.pdf)`
-                }
-              >
-                <FileText className="w-4 h-4 text-rose-600" />
-                <span>{isExportingSlip ? 'Đang tạo...' : 'Xuất phiếu PDF'}</span>
-              </button>
-              {isMobileOrTablet && (
-                <button
-                  type="button"
-                  onClick={() => handleExportSlip(true)}
-                  disabled={isExportingSlip}
-                  className="px-2.5 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
-                  title={`Tải thẳng file Phieu_${workOrder.code}.pdf về máy`}
-                >
-                  <Download className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Tải về</span>
-                </button>
+              {!isRequesterViewingPeriodic && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleExportSlip(false)}
+                    disabled={isExportingSlip}
+                    className="px-3 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
+                    title={
+                      isMobileOrTablet
+                        ? `Chia sẻ hoặc xuất phiếu PDF (Phieu_${workOrder.code}.pdf)`
+                        : `Tải xuống thẳng phiếu PDF (Phieu_${workOrder.code}.pdf)`
+                    }
+                  >
+                    <FileText className="w-4 h-4 text-rose-600" />
+                    <span>{isExportingSlip ? 'Đang tạo...' : 'Xuất phiếu PDF'}</span>
+                  </button>
+                  {isMobileOrTablet && (
+                    <button
+                      type="button"
+                      onClick={() => handleExportSlip(true)}
+                      disabled={isExportingSlip}
+                      className="px-2.5 py-1.5 text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-xs flex items-center gap-1 shadow-2xs active:scale-95 transition-all cursor-pointer touch-manipulation disabled:opacity-50"
+                      title={`Tải thẳng file Phieu_${workOrder.code}.pdf về máy`}
+                    >
+                      <Download className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Tải về</span>
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -2077,7 +2136,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
-              {isTemplateChecklist ? (
+              {isTemplateChecklist && !isRequesterViewingPeriodic ? (
                 <>
                   <ListChecks className="w-4 h-4 text-blue-600" />
                   <span>Checklist &amp; Thông tin</span>
@@ -2100,7 +2159,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 <span>Thông tin chung</span>
               )}
             </button>
-            {isMaintenanceOrder && (
+            {isMaintenanceOrder && !isRequesterViewingPeriodic && (
               <button
                 onClick={() => setActiveTab('checklist')}
                 className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
@@ -2122,7 +2181,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 </span>
               </button>
             )}
-            {!isTemplateChecklist && (
+            {!isTemplateChecklist && !isRequesterViewingPeriodic && (
               <button
                 onClick={() => setActiveTab('photos')}
                 className={`py-3 px-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 ${
@@ -2224,8 +2283,8 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
           <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-6">
             {activeTab === 'info' && (
               <div className="space-y-6">
-                {/* Mục Checklist (hiện nổi bật, nằm trước các phần khác với công việc sinh từ mẫu Bảo dưỡng / An toàn) */}
-                {isTemplateChecklist && (
+                {/* Mục Checklist (hiện nổi bật, nằm trước các phần khác với công việc sinh từ mẫu Bảo dưỡng / An toàn; ẩn với Cửa hàng trưởng) */}
+                {isTemplateChecklist && !isRequesterViewingPeriodic && (
                   <div className="space-y-2">
                     {!readOnly &&
                       workOrder.status !== 'Chờ duyệt' &&
@@ -3381,7 +3440,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               </div>
             )}
 
-            {activeTab === 'checklist' && (
+            {activeTab === 'checklist' && !isRequesterViewingPeriodic && (
               <div className="space-y-4">
                 <div className="bg-blue-50/70 p-4 rounded-2xl border border-blue-200/80 flex items-start justify-between gap-3">
                   <div>
@@ -3467,7 +3526,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
               </div>
             )}
 
-            {!isTemplateChecklist && activeTab === 'photos' && (
+            {!isTemplateChecklist && !isRequesterViewingPeriodic && activeTab === 'photos' && (
               <PhotoSection
                 workOrderId={workOrder.id}
                 photos={photos}

@@ -640,6 +640,14 @@ function getEventLabel(event: string): string {
       return 'Hoàn thành mốc dự án CSVC';
     case 'scheduled_job_started':
       return 'Việc hẹn trước bắt đầu hôm nay';
+    case 'ppm_scheduled':
+      return 'Lịch bảo dưỡng / an toàn mới cho cửa hàng';
+    case 'ppm_started':
+      return 'Kỹ thuật bắt đầu bảo dưỡng / an toàn';
+    case 'ppm_done':
+      return 'Hoàn thành bảo dưỡng / an toàn';
+    case 'ppm_upcoming':
+      return 'Nhắc trước lịch bảo dưỡng / an toàn (3 ngày)';
     default:
       return event;
   }
@@ -676,6 +684,11 @@ app.post('/api/push', async (req: Request, res: Response) => {
     const isCsvcProjectAssigned = event === 'csvc_project_assigned';
     const isCsvcMilestoneCompleted = event === 'csvc_milestone_completed';
     const isScheduledJobStarted = event === 'scheduled_job_started';
+    const isPpmScheduled = event === 'ppm_scheduled';
+    const isPpmStarted = event === 'ppm_started';
+    const isPpmDone = event === 'ppm_done';
+    const isPpmUpcoming = event === 'ppm_upcoming';
+    const isPpmChtEvent = isPpmScheduled || isPpmStarted || isPpmDone || isPpmUpcoming;
     const isNonWorkOrderEvent =
       isMachineIssueEvent ||
       isToolKitReportCreated ||
@@ -684,7 +697,8 @@ app.post('/api/push', async (req: Request, res: Response) => {
       isToolKitCheckSubmitted ||
       isToolKitCheckRework ||
       isCsvcProjectAssigned ||
-      isCsvcMilestoneCompleted;
+      isCsvcMilestoneCompleted ||
+      isPpmUpcoming;
 
     // 1. Fetch work order details via Firestore REST API (with robust fallback to extra)
     const fetchedWorkOrder = isNonWorkOrderEvent ? null : await fetchWorkOrder(workOrderId, idToken);
@@ -834,12 +848,12 @@ app.post('/api/push', async (req: Request, res: Response) => {
 
     const allSubscriptions = Array.from(docsMap.values());
 
-    // For store staff events, also read users collection (authorized users can read users)
+    // For store staff & PPM CHT events, also read users collection (authorized users can read users)
     // to resolve Cửa hàng trưởng (role === 'requester' with matching locationIds)
     const usersByUid = new Map<string, any>();
     const isStoreStaffEvent = event === 'store_staff_pending' || event === 'store_staff_urgent';
     const targetLocationId = String(workOrder.locationId || extra?.locationId || '').trim();
-    if (isStoreStaffEvent) {
+    if (isStoreStaffEvent || isPpmChtEvent) {
       const usersRes = await runStructuredQuery({ from: [{ collectionId: 'users' }] }, idToken);
       if (usersRes.error) {
         queryErrors.push(`Users query (CHT lookup): ${usersRes.error}`);
@@ -964,6 +978,49 @@ app.post('/api/push', async (req: Request, res: Response) => {
             uid: subUid,
             id: subDoc.id,
             reason: storeEventReason,
+          });
+        }
+        continue;
+      }
+
+      // Special routing for periodic maintenance/safety notifications to Cửa hàng trưởng (requester của cơ sở)
+      if (isPpmChtEvent) {
+        const matchedUserDoc = usersByUid.get(subUid);
+        const effectiveRole = matchedUserDoc?.role || subRole;
+        const isDisabledUser = matchedUserDoc?.disabled === true;
+        const userLocs: string[] = Array.isArray(matchedUserDoc?.locationIds) ? matchedUserDoc.locationIds : [];
+        const subLocs: string[] = Array.isArray(subDoc.locationIds) ? subDoc.locationIds : [];
+        const mergedLocIds = new Set<string>([...userLocs, ...subLocs]);
+
+        const isStoreManagerForLocation =
+          !isDisabledUser &&
+          effectiveRole === 'requester' &&
+          Boolean(targetLocationId) &&
+          mergedLocIds.has(targetLocationId);
+
+        if (isStoreManagerForLocation) {
+          targetSubs.push(subDoc);
+          targetList.push({
+            email: subEmail,
+            role: effectiveRole,
+            platform: subPlatform,
+            uid: subUid,
+            id: subDoc.id,
+            reason: 'Cửa hàng trưởng của cơ sở (Thông báo Bảo dưỡng & An toàn)',
+          });
+        } else {
+          const skipReason = 'Thông báo Bảo dưỡng & An toàn chỉ gửi cho Cửa hàng trưởng của cơ sở';
+          skippedList.push({ email: subEmail, role: effectiveRole, platform: subPlatform, reason: skipReason });
+          deviceResults.push({
+            id: subDoc.id,
+            uid: subUid,
+            email: subEmail,
+            role: effectiveRole,
+            platform: subPlatform,
+            endpointHash: subDoc.id,
+            status: 'skipped',
+            resultMessage: `Bỏ qua (${skipReason})`,
+            reason: skipReason,
           });
         }
         continue;
@@ -1461,6 +1518,61 @@ app.post('/api/push', async (req: Request, res: Response) => {
         break;
       }
 
+      case 'ppm_scheduled': {
+        const ppmType = String(extra?.planType || workOrder?.planType || '').trim() === 'safety' ? 'an toàn' : 'bảo dưỡng';
+        const ppmLoc = String(extra?.locationName || workOrder?.locationName || 'cơ sở').trim() || 'cơ sở';
+        const rawDue = String(extra?.dueDate || workOrder?.dueDate || '').trim();
+        const mDue = /^(\d{4})-(\d{2})-(\d{2})/.exec(rawDue);
+        const dueDisplay = mDue ? `${mDue[3]}/${mDue[2]}/${mDue[1]}` : rawDue;
+        title = ppmType === 'an toàn' ? '📅 Lịch an toàn mới' : '📅 Lịch bảo dưỡng mới';
+        body = `Có lịch ${ppmType} mới tại ${ppmLoc}${dueDisplay ? `, hạn ${dueDisplay}` : ''}`;
+        break;
+      }
+
+      case 'ppm_started': {
+        const ppmType = String(extra?.planType || workOrder?.planType || '').trim() === 'safety' ? 'an toàn' : 'bảo dưỡng';
+        const ppmLoc = String(extra?.locationName || workOrder?.locationName || 'cơ sở').trim() || 'cơ sở';
+        title = ppmType === 'an toàn' ? '🛡️ Bắt đầu kiểm tra an toàn' : '🔧 Bắt đầu bảo dưỡng';
+        body = `Kỹ thuật ${callerName} bắt đầu ${ppmType} tại ${ppmLoc}, vui lòng phối hợp`;
+        break;
+      }
+
+      case 'ppm_done': {
+        const ppmType = String(extra?.planType || workOrder?.planType || '').trim() === 'safety' ? 'an toàn' : 'bảo dưỡng';
+        const ppmLoc = String(extra?.locationName || workOrder?.locationName || 'cơ sở').trim() || 'cơ sở';
+        const summaryFromOrder = workOrder?.checklistSummary;
+        const hasSummary =
+          typeof extra?.hasChecklistSummary === 'boolean'
+            ? extra.hasChecklistSummary
+            : Boolean(summaryFromOrder);
+        const failCount =
+          typeof extra?.failCount === 'number'
+            ? extra.failCount
+            : typeof summaryFromOrder?.failCount === 'number'
+            ? summaryFromOrder.failCount
+            : 0;
+        const resultLabel = hasSummary
+          ? failCount === 0
+            ? 'Đạt'
+            : `Có ${failCount} mục chưa đạt`
+          : 'Hoàn thành';
+        title = ppmType === 'an toàn' ? '✅ Hoàn thành kiểm tra an toàn' : '✅ Hoàn thành bảo dưỡng';
+        body = `Đã xong ${ppmType} tại ${ppmLoc}: ${resultLabel}`;
+        break;
+      }
+
+      case 'ppm_upcoming': {
+        const ppmType = String(extra?.planType || '').trim() === 'safety' ? 'an toàn' : 'bảo dưỡng';
+        const ppmLoc = String(extra?.locationName || 'cơ sở').trim() || 'cơ sở';
+        const rawNextDue = String(extra?.nextDue || '').trim();
+        const mDue = /^(\d{4})-(\d{2})-(\d{2})/.exec(rawNextDue);
+        const dueDisplay = mDue ? `${mDue[3]}/${mDue[2]}/${mDue[1]}` : rawNextDue;
+        const planTitle = String(extra?.planTitle || '').trim();
+        title = ppmType === 'an toàn' ? '⏰ Sắp đến lịch an toàn' : '⏰ Sắp đến lịch bảo dưỡng';
+        body = `Sắp đến lịch ${ppmType}${planTitle ? ` (${planTitle})` : ''} tại ${ppmLoc}${dueDisplay ? `, ngày ${dueDisplay}` : ''}`;
+        break;
+      }
+
       default:
         res.status(400).json({ error: `Sự kiện không hỗ trợ: ${event}` });
         return;
@@ -1472,7 +1584,9 @@ app.post('/api/push', async (req: Request, res: Response) => {
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       url:
-        isCsvcProjectAssigned || isCsvcMilestoneCompleted
+        isPpmChtEvent
+          ? '/?tab=storeMaintenance'
+          : isCsvcProjectAssigned || isCsvcMilestoneCompleted
           ? '/?tab=csvcProjects'
           : event === 'machine_issue_reported'
           ? '/?tab=toolkits&sub=shared'
@@ -1486,7 +1600,9 @@ app.post('/api/push', async (req: Request, res: Response) => {
       workOrderId,
       code,
       tag:
-        isCsvcProjectAssigned || isCsvcMilestoneCompleted
+        isPpmChtEvent
+          ? `ppm-${event}-${workOrderId}`
+          : isCsvcProjectAssigned || isCsvcMilestoneCompleted
           ? `csvc-${workOrderId}`
           : event === 'machine_issue_reported'
           ? `machine-${workOrderId}`

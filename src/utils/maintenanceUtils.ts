@@ -5,6 +5,7 @@ import {
   PpmTemplate,
   WorkOrder,
   UserProfile,
+  LocationItem,
   getPlanType,
   getPlanChecklistMode,
   getPlanCompletionDays,
@@ -14,7 +15,7 @@ import {
 } from '../types';
 import { collection, addDoc, updateDoc, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../services/firebase';
-import { triggerPushNotification } from '../services/pushNotificationService';
+import { triggerPushNotification, triggerPpmScheduledPush } from '../services/pushNotificationService';
 import {
   generateNextWorkOrderCode,
   WorkOrderCodeGenerationError,
@@ -400,7 +401,7 @@ export async function checkAndGenerateMaintenanceWorkOrders(
   workOrders: WorkOrder[],
   currentUser: UserProfile,
   ppmTemplates: Partial<Record<MaintenancePlanType, PpmTemplate>> = {},
-  options?: { onCodeError?: (msg: string) => void }
+  options?: { onCodeError?: (msg: string) => void; locations?: LocationItem[] }
 ): Promise<number> {
   if (activeScanPromise) {
     return activeScanPromise;
@@ -409,6 +410,9 @@ export async function checkAndGenerateMaintenanceWorkOrders(
   activeScanPromise = (async () => {
     const todayHcm = getTodayHoChiMinh();
     const thresholdStr = addDaysYmd(todayHcm, 3);
+    const locationNameMap = new Map(
+      (options?.locations || []).map((loc) => [loc.id, loc.name])
+    );
 
     // Cache tạm mẫu chung trong 1 lượt quét để tránh gọi Firestore lặp lại
     const resolvedTemplates: Partial<Record<MaintenancePlanType, PpmTemplate | null>> = {
@@ -597,14 +601,29 @@ export async function checkAndGenerateMaintenanceWorkOrders(
           timestamp: now,
         });
 
+        const resolvedLocationName =
+          locationNameMap.get(plan.locationId) || newOrder.locationName || '';
+
         // Push notification non-blocking
         triggerPushNotification('new_request', docRef.id, {
           actorName: effectivePlanType === 'safety' ? 'Hệ thống an toàn' : 'Hệ thống bảo dưỡng',
           workOrderCode: newOrder.code,
           workOrderTitle: newOrder.title,
-          locationName: newOrder.locationName || '',
+          locationName: resolvedLocationName,
           priority: newOrder.priority || 'trung_binh',
           changes: `tự động tạo từ kế hoạch ${typeDescLabel} "${plan.title}"`,
+        });
+
+        // Push notification tới Cửa hàng trưởng của cơ sở về lịch bảo dưỡng / an toàn mới
+        triggerPpmScheduledPush({
+          workOrderId: docRef.id,
+          workOrderCode: newOrder.code,
+          workOrderTitle: newOrder.title,
+          locationId: plan.locationId,
+          locationName: resolvedLocationName,
+          planType: effectivePlanType,
+          dueDate: workOrderDueYmd,
+          actorName: effectivePlanType === 'safety' ? 'Hệ thống an toàn' : 'Hệ thống bảo dưỡng',
         });
 
         generatedCount++;
